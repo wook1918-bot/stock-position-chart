@@ -247,13 +247,20 @@ def fetch_top_market_stocks(market: str = "ALL", pages_per_market: int = 2):
 # ── 연간 실적·밸류에이션 ──────────────────────────────────────────────
 # 네이버 증권 연간 실적 API의 rowList를 표시용·계산용으로 파싱한다.
 # 단위: 매출액·영업이익·당기순이익 억원 / EPS·BPS·주당배당금 원 / 비율 % / PER·PBR 배
+# 네이버 연간 실적 API가 주는 16개 항목만 쓴다(없는 항목은 '-'로 남는다).
+# 영업활동현금흐름·현금성자산은 이 API에 없어 '정성 체크리스트'에서 직접 확인하도록 안내한다.
 _FIN_ROWS = [
     ("매출액", "매출액(억원)", "{:,.0f}"),
     ("영업이익", "영업이익(억원)", "{:,.0f}"),
     ("영업이익률", "영업이익률(%)", "{:.2f}"),
     ("당기순이익", "당기순이익(억원)", "{:,.0f}"),
+    ("지배주주순이익", "지배주주순이익(억원)", "{:,.0f}"),
+    ("비지배주주순이익", "비지배주주순이익(억원)", "{:,.0f}"),
+    ("순이익률", "순이익률(%)", "{:.2f}"),
     ("ROE", "ROE(%)", "{:.2f}"),
     ("부채비율", "부채비율(%)", "{:.2f}"),
+    ("당좌비율", "당좌비율(%)", "{:.2f}"),
+    ("유보율", "유보율(%)", "{:,.0f}"),
     ("EPS", "EPS(원)", "{:,.0f}"),
     ("PER", "PER(배)", "{:.2f}"),
     ("BPS", "BPS(원)", "{:,.0f}"),
@@ -362,10 +369,65 @@ def fetch_finance_summary(code: str) -> dict:
         if latest_i is not None and opt["idx"] == latest_i:
             default_opt = pos
 
+    # 추정 주식수: 지배주주순이익(억원) ÷ EPS(원). 자사주·비지배주주 몫이 섞이지 않는다.
+    shares_est = estimate_share_count(pick("지배주주순이익", latest_i), pick("EPS", latest_i))
+
+    # 실적 연도 기준 매출 CAGR (첫 실적 연도 → 최근 실적 연도)
+    rev_actual = [
+        (i, raw["매출액"][i]) for i in range(n)
+        if is_actual[i] and not np.isnan(raw["매출액"][i]) and raw["매출액"][i] > 0
+    ]
+    revenue_cagr = np.nan
+    if len(rev_actual) >= 2:
+        (i0, v0), (i1, v1) = rev_actual[0], rev_actual[-1]
+        revenue_cagr = annual_cagr(v0, v1, i1 - i0)
+
+    # 영업이익 → 지배주주순이익 전환율: 실적 3개년 중앙값(일회성 이익·손실 왜곡 완화)
+    conv = [
+        raw["지배주주순이익"][i] / raw["영업이익"][i]
+        for i in range(n)
+        if is_actual[i]
+        and not np.isnan(raw["영업이익"][i]) and raw["영업이익"][i] > 0
+        and not np.isnan(raw["지배주주순이익"][i])
+    ]
+    net_to_op = float(np.clip(np.median(conv[-3:]), 0.0, 1.5)) if conv else np.nan
+
+    # 2026 컨센서스 매출 성장률(최근 실적 대비, 1년)
+    # 컨센서스 매출이 최근 실적의 0.5~2배를 벗어나면 데이터 오류로 보고 쓰지 않는다.
+    revenue_growth_cons = np.nan
+    r_l, r_c = pick("매출액", latest_i), pick("매출액", cons_i)
+    if pd.notna(r_l) and pd.notna(r_c) and r_l > 0 and 0.5 <= r_c / r_l <= 2.0:
+        revenue_growth_cons = (r_c / r_l - 1) * 100
+
+    # 시나리오 기준 연도 후보(매출액이 있는 열)
+    year_options = [
+        {
+            "label": labels[i],
+            "idx": i,
+            "revenue": float(raw["매출액"][i]),
+            "op_margin": pick("영업이익률", i),
+            "is_actual": bool(is_actual[i]),
+        }
+        for i in range(n)
+        if not np.isnan(raw["매출액"][i])
+    ]
+    default_year = 0
+    for pos, opt in enumerate(year_options):
+        if latest_i is not None and opt["idx"] == latest_i:
+            default_year = pos
+
+    # 실적 연도 PER 중간값: 목표 PER 기본치. 연간 EPS 기준과 배수를 맞춘다.
+    per_actual = [raw["PER"][i] for i in range(n)
+                  if is_actual[i] and not np.isnan(raw["PER"][i]) and raw["PER"][i] > 0]
+    per_median = float(np.clip(np.median(per_actual[-5:]), 3, 60)) if per_actual else np.nan
+
     return {
         "labels": labels,
         "table": table,
         "raw": raw,
+        "is_actual": is_actual,
+        "latest_i": latest_i,
+        "cons_i": cons_i,
         "latest_label": labels[latest_i] if latest_i is not None else "-",
         "eps": pick("EPS", latest_i),
         "per": pick("PER", latest_i),
@@ -373,13 +435,163 @@ def fetch_finance_summary(code: str) -> dict:
         "roe": pick("ROE", latest_i),
         "op": pick("영업이익", latest_i),
         "revenue": pick("매출액", latest_i),
+        "net_income": pick("당기순이익", latest_i),
+        "net_parent": pick("지배주주순이익", latest_i),
+        "net_minority": pick("비지배주주순이익", latest_i),
+        "net_margin": pick("순이익률", latest_i),
         "op_margin": pick("영업이익률", latest_i),
         "debt_ratio": pick("부채비율", latest_i),
+        "quick_ratio": pick("당좌비율", latest_i),
+        "reserve_ratio": pick("유보율", latest_i),
+        "dividend_per_share": pick("주당배당금", latest_i),
+        "shares_est": shares_est,
+        "revenue_cagr": revenue_cagr,
+        "net_to_op": net_to_op,
+        "year_options": year_options,
+        "default_year": default_year,
+        "per_median": per_median,
         "eps_options": eps_options,
         "default_eps_option": default_opt,
         "consensus_label": labels[cons_i] if cons_i is not None else None,
         "eps_consensus": pick("EPS", cons_i),
         "per_consensus": pick("PER", cons_i),
+        "revenue_consensus": pick("매출액", cons_i),
+        "revenue_growth_cons": revenue_growth_cons,
+        "op_consensus": pick("영업이익", cons_i),
+        "op_margin_consensus": pick("영업이익률", cons_i),
+        "net_consensus": pick("당기순이익", cons_i),
+    }
+
+
+@st.cache_data(ttl=3600)
+def fetch_market_snapshot(code: str) -> dict:
+    """네이버 종목 종합정보에서 시가총액·배당수익률·52주 고저만 뽑는다."""
+    if not code or is_index(code):
+        return {}
+    try:
+        url = f"https://m.stock.naver.com/api/stock/{code}/integration"
+        data = requests.get(url, headers=HEADERS, timeout=10).json()
+    except Exception:
+        return {}
+    items = {it.get("code"): it.get("value") for it in (data.get("totalInfos") or [])}
+
+    def num(key):
+        s = str(items.get(key, "")).replace(",", "").replace("%", "").replace("배", "").replace("원", "").strip()
+        try:
+            return float(s)
+        except ValueError:
+            return np.nan
+
+    return {
+        "market_cap_eok": parse_krw_amount(items.get("marketValue")),
+        "dividend_yield": num("dividendYieldRatio"),
+        "high52": num("highPriceOf52Weeks"),
+        "low52": num("lowPriceOf52Weeks"),
+        "per_trailing": num("per"),
+        "eps_trailing": num("eps"),
+    }
+
+
+# ── 댕기왕자식 3시나리오 밸류에이션 ──────────────────────────────────
+# 블로그 표(비관·기본·낙관)와 같은 순서: 매출액 → 영업이익 → EPS → 목표주가.
+SCENARIO_NAMES = ["비관", "기본", "낙관"]
+
+
+def annual_cagr(first_value, last_value, years) -> float:
+    """연평균 성장률(%). 값이나 연수가 0 이하면 NaN."""
+    try:
+        if years <= 0 or first_value <= 0 or last_value <= 0:
+            return float("nan")
+        return ((last_value / first_value) ** (1 / years) - 1) * 100
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def estimate_share_count(net_parent_eok, eps) -> float:
+    """지배주주순이익(억원)·EPS(원)로 추정 주식수. 적자면 NaN."""
+    try:
+        if net_parent_eok <= 0 or eps <= 0:
+            return float("nan")
+        return net_parent_eok * 1e8 / eps
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def parse_krw_amount(text) -> float:
+    """네이버 시가총액 문자열('2조 2,162억')을 억원 단위 숫자로."""
+    if text is None:
+        return float("nan")
+    s = str(text).replace(",", "").replace(" ", "").strip()
+    m = re.fullmatch(r"(?:(\d+(?:\.\d+)?)조)?(?:(\d+(?:\.\d+)?)억)?", s)
+    if not m or not (m.group(1) or m.group(2)):
+        return float("nan")
+    return float(m.group(1) or 0) * 10000 + float(m.group(2) or 0)
+
+
+def scenario_valuation(base_revenue_eok, growth_pct, op_margin_pct, target_per,
+                       net_to_op, shares, current_price, base_eps=None) -> dict:
+    """2년 뒤 3시나리오 목표주가.
+
+    매출액 기준: 매출×(1+성장률)² → 영업이익(매출×이익률) → 지배주주순이익(×전환율)
+    → EPS(÷추정 주식수) → 목표주가(EPS×목표 PER). 시가총액은 억원.
+    base_eps를 주면(TTM 기준) 매출·영업이익 없이 EPS에 성장률만 적용한다.
+    """
+    out = {
+        "매출액": np.nan, "영업이익": np.nan, "영업이익률": op_margin_pct,
+        "EPS": np.nan, "목표PER": target_per, "목표주가": np.nan,
+        "상승여력": np.nan, "시가총액": np.nan,
+    }
+    if base_eps is not None:
+        if not (np.isfinite(base_eps) and base_eps > 0):
+            return out
+        if growth_pct is None or not np.isfinite(growth_pct) or target_per is None or not np.isfinite(target_per):
+            return out
+        out["영업이익률"] = np.nan
+        out["EPS"] = base_eps * (1 + growth_pct / 100.0) ** 2
+        if not (np.isfinite(out["EPS"]) and out["EPS"] > 0 and target_per > 0):
+            return out
+        out["목표주가"] = out["EPS"] * target_per
+        if shares and np.isfinite(shares) and shares > 0:
+            out["시가총액"] = out["목표주가"] * shares / 1e8
+        if current_price and current_price > 0:
+            out["상승여력"] = (out["목표주가"] / current_price - 1) * 100
+        return out
+    for v in (base_revenue_eok, growth_pct, op_margin_pct, target_per):
+        if v is None or not np.isfinite(v):
+            return out
+    rev2 = base_revenue_eok * (1 + growth_pct / 100.0) ** 2
+    op2 = rev2 * op_margin_pct / 100.0
+    out["매출액"], out["영업이익"] = rev2, op2
+    if not (shares and np.isfinite(shares) and shares > 0):
+        return out
+    if net_to_op is None or not np.isfinite(net_to_op):
+        return out
+    net2 = op2 * net_to_op
+    eps2 = net2 * 1e8 / shares
+    out["EPS"] = eps2
+    if eps2 <= 0 or target_per <= 0:
+        return out
+    out["목표주가"] = eps2 * target_per
+    out["시가총액"] = net2 * target_per
+    if current_price and current_price > 0:
+        out["상승여력"] = (out["목표주가"] / current_price - 1) * 100
+    return out
+
+
+def scenario_defaults(revenue_growth_cons, revenue_cagr, op_margin, per_now) -> dict:
+    """비관·기본·낙관 입력값 기본치(성장률·영업이익률·목표 PER)."""
+    g = revenue_growth_cons if pd.notna(revenue_growth_cons) else revenue_cagr
+    g = float(np.clip(g, -15, 50)) if pd.notna(g) else 5.0
+    opm = float(np.clip(op_margin, 0.5, 80)) if pd.notna(op_margin) else 10.0
+    per = float(np.clip(per_now, 3, 60)) if pd.notna(per_now) and per_now > 0 else 10.0
+    return {
+        "비관": {"성장률": round(max(-15.0, g - 8), 1),
+                 "영업이익률": round(max(0.5, opm - 3), 1),
+                 "목표PER": round(max(3.0, per * 0.7), 1)},
+        "기본": {"성장률": round(g, 1), "영업이익률": round(opm, 1), "목표PER": round(per, 1)},
+        "낙관": {"성장률": round(min(60.0, g + 12), 1),
+                 "영업이익률": round(min(80.0, opm + 3), 1),
+                 "목표PER": round(min(60.0, per * 1.3), 1)},
     }
 
 
@@ -505,7 +717,8 @@ with st.sidebar:
     st.markdown("---")
     st.caption(
         "※ 본 차트와 스캐너는 공개된 블로그 차트 패턴을 역산·재현한 참고용 지표이며 투자 권유가 아닙니다. "
-        "댕기왕자 블로그 차트 34개 지점 대조 기준 평균 절대오차 약 7.4%, 중앙값 3.8%."
+        "댕기왕자 블로그 차트 34개 지점 대조 기준 평균 절대오차 약 7.4%, 중앙값 3.8%. "
+        "최근 글 차트는 블로그가 밸류에이션 목표가에 밴드를 맞춘 경우가 있어 차이가 커질 수 있습니다(3시나리오 계산기로 교차 확인)."
     )
 
 tab_chart, tab_scan = st.tabs(["📈 종목·지수 차트", "🔍 무릎 아래 종목 스캐너"])
@@ -708,63 +921,218 @@ with tab_chart:
                     st.subheader("📊 연간 실적 및 밸류에이션")
                     st.dataframe(fin["table"], use_container_width=True)
                     st.caption(
-                        "단위: 매출액·영업이익·당기순이익 억원, EPS·BPS·주당배당금 원, 비율 %. "
+                        "단위: 매출액·영업이익·순이익 억원, EPS·BPS·주당배당금 원, 비율 %. "
                         "출처: 네이버 증권 연간 실적. (E)는 증권가 예상(컨센서스) 값입니다."
                     )
 
-                    # ── 목표 PER 적정주가 계산기 ─────────────────────────
-                    st.subheader("🎯 목표 PER 적정주가 계산기")
-                    opts = fin["eps_options"]
-                    if not opts:
-                        st.info("EPS 데이터가 없어 적정주가를 계산할 수 없습니다.")
+                    # ── 재무 안정성·이익의 질 ─────────────────────────────
+                    snap = fetch_market_snapshot(code)
+                    shares = fin.get("shares_est", np.nan)
+                    if pd.isna(shares):
+                        mc_eok = snap.get("market_cap_eok", np.nan)
+                        if pd.notna(mc_eok) and cur_p > 0:
+                            shares = mc_eok * 1e8 / cur_p
+                    net_to_op = fin.get("net_to_op", np.nan)
+                    net_parent = fin.get("net_parent", np.nan)
+                    net_total = fin.get("net_income", np.nan)
+                    sel_share = (
+                        net_parent / net_total * 100
+                        if pd.notna(net_parent) and pd.notna(net_total) and net_total
+                        else np.nan
+                    )
+
+                    def _num(v, fmt="{:.1f}"):
+                        return "-" if v is None or not np.isfinite(v) else fmt.format(v)
+
+                    st.markdown("**🧱 재무 안정성·이익의 질**")
+                    s1, s2, s3, s4 = st.columns(4)
+                    s1.metric("부채비율", _num(fin.get("debt_ratio"), "{:.1f}%"))
+                    s2.metric("당좌비율", _num(fin.get("quick_ratio"), "{:.1f}%"))
+                    s3.metric("유보율", _num(fin.get("reserve_ratio"), "{:,.0f}%"))
+                    s4.metric("배당수익률", _num(snap.get("dividend_yield"), "{:.2f}%"))
+                    s5, s6, s7, s8 = st.columns(4)
+                    s5.metric("지배주주순이익 비중", _num(sel_share, "{:.0f}%"))
+                    s6.metric("영업이익→지배순이익", _num(net_to_op * 100 if pd.notna(net_to_op) else np.nan, "{:.0f}%"))
+                    s7.metric("시가총액", _num(snap.get("market_cap_eok"), "{:,.0f}억"))
+                    s8.metric(
+                        "52주 고가/저가",
+                        f"{fmt_price(snap.get('high52'), idx_flag)} / {fmt_price(snap.get('low52'), idx_flag)}",
+                    )
+                    st.caption(
+                        "부채비율 100% 이하·당좌비율 100% 이상이면 재무가 안정적입니다. 유보율은 내부에 쌓아 둔 이익의 두께, "
+                        "지배주주순이익 비중이 낮으면 자회사(비지배) 몫이 크다는 뜻입니다. 영업이익→지배순이익 전환율이 "
+                        "100%를 크게 벗어나면 일회성 이익·손실을 의심하세요. 순현금·영업현금흐름은 이 데이터에 없어 아래 체크리스트로 확인합니다."
+                    )
+
+                    # ── 3시나리오 적정주가 계산기 ─────────────────────────
+                    st.subheader("🎯 3시나리오 적정주가 계산기 (댕기왕자 방식)")
+                    year_opts = fin.get("year_options") or []
+                    per_ttm = snap.get("per_trailing", np.nan)
+                    per_med = fin.get("per_median", np.nan)
+                    if not year_opts or pd.isna(shares) or pd.isna(net_to_op):
+                        st.info("매출액·주식수·순이익 전환율 데이터가 부족해 시나리오 계산을 할 수 없습니다.")
                     else:
-                        c_eps, c_per = st.columns([2, 1])
-                        with c_eps:
-                            sel_idx = st.selectbox(
-                                "기준 EPS",
-                                options=list(range(len(opts))),
-                                index=fin["default_eps_option"],
-                                format_func=lambda i: f"{opts[i]['label']} · EPS {opts[i]['eps']:,.0f}원",
+                        eps_ttm = snap.get("eps_trailing", np.nan)
+                        y_default = year_opts[fin.get("default_year", 0)]
+                        eps_annual = (
+                            y_default["revenue"] * (y_default["op_margin"] / 100) * net_to_op * 1e8 / shares
+                            if pd.notna(y_default["op_margin"]) else np.nan
+                        )
+                        # 최근 TTM 이익이 연간 기준과 크게 다르면 TTM 기준을 기본으로 보여 준다.
+                        ttm_first = (
+                            pd.notna(eps_ttm) and eps_ttm > 0 and pd.notna(eps_annual) and eps_annual > 0
+                            and abs(eps_ttm / eps_annual - 1) >= 0.5
+                        )
+                        choices = []
+                        if pd.notna(eps_ttm) and eps_ttm > 0:
+                            choices.append({"kind": "ttm", "label": f"TTM(최근 4분기) · EPS {eps_ttm:,.0f}원"})
+                        for opt in year_opts:
+                            tag = "실적" if opt["is_actual"] else "예상"
+                            choices.append({"kind": "year", "opt": opt,
+                                            "label": f"{opt['label']} {tag} · 매출 {opt['revenue']:,.0f}억원"})
+                        default_choice = fin.get("default_year", 0) + (1 if choices and choices[0]["kind"] == "ttm" else 0)
+                        default_choice = 0 if ttm_first else default_choice
+                        y_sel = st.selectbox(
+                            "기준(매출·이익 기준)",
+                            options=list(range(len(choices))),
+                            index=default_choice,
+                            format_func=lambda i: choices[i]["label"],
+                            key=f"sc_year_{code}",
+                        )
+                        is_ttm = choices[y_sel]["kind"] == "ttm"
+                        if is_ttm:
+                            base_rev, opm_now, eps_base = np.nan, np.nan, float(eps_ttm)
+                            per_default = per_ttm if pd.notna(per_ttm) and per_ttm > 0 else per_med
+                            st.caption(
+                                f"기준: TTM(최근 4분기) EPS {eps_ttm:,.0f}원 · 추정 주식수 {shares / 1e4:,.1f}만주 · "
+                                f"현재가 {fmt_price(cur_p, idx_flag)} (TTM PER {_num(per_ttm, '{:.1f}배')}) — "
+                                "매출·영업이익률 대신 EPS에 성장률을 직접 적용합니다."
                             )
-                        with c_per:
-                            per_now = fin["per"]
-                            if pd.notna(per_now) and per_now > 0:
-                                per_default = float(min(max(round(float(per_now)), 1), 200))
-                            else:
-                                per_default = 10.0
-                            target_per = st.number_input(
-                                "목표 PER(배)",
-                                min_value=0.1,
-                                max_value=200.0,
-                                value=per_default,
-                                step=0.5,
+                        else:
+                            y_opt = choices[y_sel]["opt"]
+                            base_rev, opm_now = y_opt["revenue"], y_opt["op_margin"]
+                            eps_base = (
+                                base_rev * (opm_now / 100) * net_to_op * 1e8 / shares
+                                if pd.notna(opm_now) else np.nan
+                            )
+                            comparable = (
+                                pd.notna(eps_ttm) and eps_ttm > 0 and pd.notna(eps_base) and eps_base > 0
+                                and abs(eps_ttm / eps_base - 1) < 0.5
+                            )
+                            per_default = per_ttm if comparable else per_med
+                            st.caption(
+                                f"기준: {y_opt['label']} 매출 {base_rev:,.0f}억원 · 영업이익률 {_num(opm_now, '{:.2f}%')} · "
+                                f"영업이익→지배순이익 {net_to_op * 100:.0f}% · 추정 주식수 {shares / 1e4:,.1f}만주 · "
+                                f"현재가 {fmt_price(cur_p, idx_flag)} (TTM PER {_num(per_ttm, '{:.1f}배')}, 실적연도 PER 중간값 {_num(per_med, '{:.1f}배')})"
+                            )
+                            if pd.notna(eps_ttm) and eps_ttm > 0 and pd.notna(eps_base) and eps_base > 0:
+                                diff_pct = (eps_ttm / eps_base - 1) * 100
+                                if abs(diff_pct) >= 50:
+                                    st.warning(
+                                        f"최근 TTM EPS({eps_ttm:,.0f}원)가 기준 연도 환산 EPS({eps_base:,.0f}원)와 "
+                                        f"{diff_pct:+.0f}% 차이납니다. 목표 PER은 실적연도 중간값({_num(per_default, '{:.1f}배')})으로 잡았습니다. "
+                                        "기준을 TTM으로 바꾸면 최근 이익을 반영할 수 있습니다."
+                                    )
+                        if pd.isna(per_default) or per_default <= 0:
+                            per_default = fin.get("per_consensus", np.nan)
+                        defaults = scenario_defaults(
+                            fin.get("revenue_growth_cons"), fin.get("revenue_cagr"),
+                            fin.get("op_margin") if is_ttm or pd.isna(opm_now) else opm_now,
+                            per_default,
+                        )
+                        vals, cols3 = {}, st.columns(3)
+                        for col, sname in zip(cols3, SCENARIO_NAMES):
+                            d = defaults[sname]
+                            with col:
+                                st.markdown(f"**{sname}**")
+                                g_in = st.number_input(
+                                    "2년 EPS 성장률(%/년)" if is_ttm else "2년 매출 성장률(%/년)",
+                                    min_value=-30.0, max_value=100.0,
+                                    value=float(d["성장률"]), step=1.0, key=f"sc_g_{code}_{sname}",
+                                )
+                                if is_ttm:
+                                    m_in = np.nan
+                                    st.caption("TTM 기준: 영업이익률 없이 EPS에 성장률을 적용")
+                                else:
+                                    m_in = st.number_input(
+                                        "영업이익률(%)", min_value=-20.0, max_value=80.0,
+                                        value=float(d["영업이익률"]), step=0.5, key=f"sc_m_{code}_{sname}",
+                                    )
+                                p_in = st.number_input(
+                                    "목표 PER(배)", min_value=1.0, max_value=100.0,
+                                    value=float(d["목표PER"]), step=0.5, key=f"sc_p_{code}_{sname}",
+                                )
+                            vals[sname] = scenario_valuation(
+                                base_rev, g_in, m_in, p_in, net_to_op, shares, cur_p,
+                                base_eps=eps_base if is_ttm else None,
                             )
 
-                        eps_sel = float(opts[sel_idx]["eps"])
-                        fair = eps_sel * target_per
-                        upside = (fair - cur_p) / cur_p * 100.0
-                        fair_zone = describe_price_zone(fair, last)
+                        def _cell(v, fmt):
+                            return "-" if v is None or not np.isfinite(v) else fmt.format(v)
 
+                        rows = []
+                        for sname in SCENARIO_NAMES:
+                            r = vals[sname]
+                            rows.append({
+                                "구분": sname,
+                                "매출액(억원)": _cell(r["매출액"], "{:,.0f}"),
+                                "영업이익(억원)": _cell(r["영업이익"], "{:,.0f}"),
+                                "영업이익률(%)": _cell(r["영업이익률"], "{:,.1f}"),
+                                "예상 EPS(원)": _cell(r["EPS"], "{:,.0f}"),
+                                "목표 PER(배)": _cell(r["목표PER"], "{:,.1f}"),
+                                "목표주가(원)": _cell(r["목표주가"], "{:,.0f}"),
+                                "상승여력(%)": _cell(r["상승여력"], "{:+.1f}"),
+                                "2년 뒤 시가총액(억원)": _cell(r["시가총액"], "{:,.0f}"),
+                                "차트 위치": describe_price_zone(r["목표주가"], last),
+                            })
+                        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+                        b = vals["기본"]
                         m1, m2, m3 = st.columns(3)
-                        m1.metric("적정주가", fmt_price(fair, idx_flag), f"{upside:+.1f}% (현재가 대비)")
-                        m2.metric("계산식", f"{eps_sel:,.0f}원 × {target_per:g}배")
-                        m3.metric("차트상 위치", fair_zone)
+                        m1.metric(
+                            "기본 시나리오 목표주가", fmt_price(b["목표주가"], idx_flag),
+                            _cell(b["상승여력"], "{:+.1f}% (현재가 대비)"),
+                        )
+                        m2.metric("2년 뒤 예상 시가총액", _cell(b["시가총액"], "{:,.0f}억원"))
+                        m3.metric("기본 목표가 차트 위치", describe_price_zone(b["목표주가"], last))
+                        st.caption(
+                            "※ 댕기왕자 표와 같은 순서(매출액→영업이익→예상 EPS→목표주가)입니다. "
+                            "기본 성장률은 2026 컨센서스 매출 성장률(없으면 실적 CAGR), 목표 PER은 실적 연도 PER 중간값(현재 TTM PER이 있으면 참고)으로 잡았습니다. "
+                            "성장률·이익률·목표 PER을 바꾸면 세 시나리오가 함께 갱신됩니다. 적자 시나리오는 상승여력이 음수로 나오며, 투자 권유가 아닙니다."
+                        )
 
-                        knee_now = float(last["무릎(파랑)"]) if pd.notna(last["무릎(파랑)"]) else np.nan
-                        knee_txt = (
-                            f"무릎(파랑) 대비 {(fair - knee_now) / knee_now * 100:+.1f}%"
-                            if pd.notna(knee_now) and knee_now
-                            else "-"
-                        )
-                        cur_per_txt = f"{cur_p / eps_sel:.2f}배" if eps_sel else "-"
-                        st.caption(
-                            f"현재가 {fmt_price(cur_p, idx_flag)} ÷ 기준 EPS {eps_sel:,.0f}원 = PER {cur_per_txt} · "
-                            f"적정주가 {fmt_price(fair, idx_flag)}은 {knee_txt} 지점입니다. "
-                            f"목표 PER을 바꾸면 적정주가와 상승여력이 바로 갱신됩니다."
-                        )
-                        st.caption(
-                            "※ 적정주가는 목표 PER 가정에 따른 참고치이며 투자 권유가 아닙니다. "
-                            "EPS가 마이너스인 기업은 계산값이 의미를 갖지 않습니다."
+                    with st.expander("🔎 정성 점검 체크리스트 — 숫자로 안 잡히는 부분"):
+                        st.markdown(
+                            """
+**1. 이익의 질**
+- 영업활동현금흐름이 당기순이익보다 크거나 비슷한가? (현금흐름표)
+- 자산매각·관계기업 지분법·소송충당 등 일회성 이익이 순이익을 부풀리지 않았는가?
+
+**2. 재무 건전성**
+- 순현금/순차입금 = (현금성자산 + 단기금융상품) − (총차입금 + 리스부채)
+- 이자보상배율(영업이익 ÷ 이자비용)이 3배 이상인가?
+
+**3. 지배주주 몫**
+- 비지배주주순이익 비중이 큰가? (자회사 이익이 지배주주에게 오지 않음)
+- 자사주가 많으면 EPS·주당가치가 왜곡된다.
+
+**4. 성장의 근거와 비용**
+- 수주잔고·계약잔액이 실제 매출로 이어지는가?
+- 신규 공장·설비 준공 일정이 밀리지 않는가? CAPEX·이자비용 부담은?
+- 가동률·판가·원가율 추이.
+
+**5. 산업·경쟁 리스크**
+- AI 음원·콘텐츠처럼 수익 구조를 흔드는 대체재가 있는가?
+- 규제·환율·원자재·경쟁 심화.
+
+**6. 밸류에이션 점검**
+- 목표 PER의 근거(과거 밸류에이션 밴드·동종 업계)가 있는가?
+- 2년 뒤 기본 시나리오 상승여력이 30% 이상인가? (댕기왕자 기준)
+- 기본 목표가가 차트의 어느 단계(무릎~허벅지 등)에 놓이는가?
+
+> 최근 글에서 실제로 적용된 예: 에스엠 순현금 약 4,619억원(리스부채 964억 차감), 지니언스 영업현금흐름 적자,
+> 안랩 자사주 제외, 바이넥스 오송 공장 준공 2027-05-31로 지연·투자비 증가.
+                            """
                         )
                 elif not idx_flag:
                     st.info("이 종목의 연간 실적 데이터를 네이버 증권에서 가져오지 못했습니다.")
