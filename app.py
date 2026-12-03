@@ -1628,7 +1628,7 @@ with tab_deekelly:
         q_deek = st.text_input("종목명·종목코드 검색", value="", placeholder="예: 현대차, 005380")
 
     _filtered = filter_deekelly_items(_items, zone_opt, q_deek)
-    _rows = deekelly_rows(_filtered)
+    _rows = sorted(deekelly_rows(_filtered), key=lambda r: r["작성일"], reverse=True)
 
     if not _rows:
         st.info("조건에 맞는 종목이 없습니다. 위치 구분이나 검색어를 바꿔 보세요.")
