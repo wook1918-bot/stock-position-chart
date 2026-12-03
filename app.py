@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
+import json
+from pathlib import Path
 import re
 import threading
 import urllib.parse
@@ -18,7 +20,8 @@ st.set_page_config(
 
 st.title("📊 주가위치분석시스템 차트 (KRX)")
 st.caption(
-    "종목·지수 검색 차트(신호 마커 포함)와 '무릎(파랑) 아래' 저위치 종목 스캐너를 제공합니다. "
+    "종목·지수 검색 차트(신호 마커 포함)와 '무릎(파랑) 아래' 저위치 종목 스캐너, "
+    "댕기왕자 블로그가 '무릎 아래'라고 한 종목 정리를 제공합니다. "
     "기준선은 고가 120일·650일 이동평균을 혼합(0.3/0.7)한 값이며, 단계는 댕기왕자 블로그 차트 대조로 "
     "역산한 비율(바닥 0.20 ~ 상투 4.16)을 씁니다."
 )
@@ -965,7 +968,75 @@ with st.sidebar:
         "최근 글 차트는 블로그가 밸류에이션 목표가에 밴드를 맞춘 경우가 있어 차이가 커질 수 있습니다(3시나리오 계산기로 교차 확인)."
     )
 
-tab_chart, tab_scan = st.tabs(["📈 종목·지수 차트", "🔍 무릎 아래 종목 스캐너"])
+# ── 댕기왕자 블로그 '무릎 아래' 종목 (최근 3개월) ─────────────────────────────
+DEEK_DATA_PATH = Path(__file__).resolve().parent / "data" / "deekelly_below_knee.json"
+DEEK_SOURCE_URL = "https://blog.naver.com/deekelly"
+DEEK_COLUMNS = [
+    "작성일", "종목명", "코드", "시장", "블로그 위치", "위치 구분",
+    "상승여력/목표가", "핵심 요약", "글 제목", "원문",
+]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_deekelly_data(path: str = str(DEEK_DATA_PATH)) -> dict:
+    """블로그 '무릎 아래' 종목 정리 JSON. 크롤링 없이 레포 파일만 읽는다."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        # 파일이 없거나 깨져도 나머지 탭은 살린다
+        return {"items": [], "boundary_items": [], "index_items": []}
+
+
+def filter_deekelly_items(items: list, zone_group: str = "전체", query: str = "") -> list:
+    """위치 구분·종목명/코드 검색으로 목록을 거른다(순수 함수)."""
+    out = list(items)
+    if zone_group and zone_group != "전체":
+        if zone_group == "바닥·발목":
+            out = [r for r in out if r.get("zone_group") in ("바닥", "발목")]
+        else:
+            out = [r for r in out if r.get("zone_group") == zone_group]
+    q = (query or "").strip()
+    if q:
+        out = [r for r in out if q in r.get("name", "") or q in r.get("code", "")]
+    return out
+
+
+def deekelly_rows(items: list) -> list:
+    """JSON 항목을 표로 쓰기 좋은 dict 목록으로 바꾼다."""
+    rows = []
+    for r in items:
+        hist = r.get("history") or []
+        summary = r.get("summary", "")
+        if hist:
+            prev = "; ".join(f"{h.get('date', '')} {h.get('zone', '')}" for h in hist)
+            summary = f"{summary} (이전 글: {prev})"
+        rows.append(
+            {
+                "작성일": r.get("date", ""),
+                "종목명": r.get("name", ""),
+                "코드": r.get("code", ""),
+                "시장": r.get("market", ""),
+                "블로그 위치": r.get("zone", ""),
+                "위치 구분": r.get("zone_group", ""),
+                "상승여력/목표가": r.get("upside", ""),
+                "핵심 요약": summary,
+                "글 제목": r.get("title", ""),
+                "원문": r.get("url", ""),
+            }
+        )
+    return rows
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def deekelly_current_position(code: str, name: str, market: str):
+    """선택 종목의 현재가·앱 기준 무릎 대비 괴리율(%)."""
+    return stock_position(code, name, market)
+
+
+tab_chart, tab_scan, tab_deekelly = st.tabs(
+    ["📈 종목·지수 차트", "🔍 무릎 아래 종목 스캐너", "📝 댕기왕자 무릎 아래 종목"]
+)
 
 with tab_chart:
     period_label = st.radio(
@@ -1138,11 +1209,31 @@ with tab_chart:
                         gridcolor="#e5e5e5",
                         row=1, col=1,
                     )
+                # 현재가: 빨간 점선 + 금액 숫자 라벨(오른쪽 안쪽에 붙여 잘리지 않게)
+                if idx_flag:
+                    price_tag = f"현재 {cur_p:,.2f}"
+                else:
+                    price_tag = f"현재가 {fmt_price(cur_p, idx_flag)}"
+                _y_lo = float(min(view["low"].min(), view["바닥(빨강)"].min()))
+                _y_hi = float(max(view["high"].max(), view["상투(빨강)"].max()))
+                # 현재가가 화면 위쪽에 있으면 라벨을 선 아래로 내려 잘리지 않게 한다
+                _price_near_top = cur_p > _y_lo + (_y_hi - _y_lo) * 0.85
+                # 로그 스케일에서는 annotation y를 log10 값으로 줘야 그 위치에 찍힌다(plotly 규칙)
+                _anno_y = float(np.log10(cur_p)) if use_log else float(cur_p)
                 fig.add_hline(
-                    y=cur_p, line_dash="dot", line_color="#d62828", line_width=1,
-                    annotation_text=f" {fmt_price(cur_p, idx_flag)}",
-                    annotation_position="right",
-                    annotation_font_color="#d62828",
+                    y=cur_p, line_dash="dot", line_color="#d62828", line_width=1.3,
+                    row=1, col=1,
+                )
+                fig.add_annotation(
+                    xref="x domain", yref="y", x=0.997, y=_anno_y,
+                    text=f"<b>{price_tag}</b>",
+                    showarrow=False,
+                    xanchor="right",
+                    yanchor="top" if _price_near_top else "bottom",
+                    yshift=-4 if _price_near_top else 4,
+                    font=dict(color="#d62828", size=12),
+                    bgcolor="rgba(255,255,255,0.88)",
+                    bordercolor="#d62828", borderwidth=1, borderpad=3,
                     row=1, col=1,
                 )
                 fig.update_yaxes(range=[0, 100], row=2, col=1)
@@ -1495,3 +1586,133 @@ with tab_scan:
 
             pick = st.selectbox("바로 차트로 볼 종목 선택", res_df["종목명"].tolist())
             st.button("선택 종목 차트 열기", on_click=set_selected_stock, args=(pick,))
+
+with tab_deekelly:
+    st.subheader("📝 댕기왕자 블로그가 '무릎 아래'라고 한 종목 (최근 3개월)")
+    _deek = load_deekelly_data()
+    _items = _deek.get("items", [])
+    _boundary = _deek.get("boundary_items", [])
+    _indices = _deek.get("index_items", [])
+    st.caption(
+        f"기준 기간 **{_deek.get('window_start', '')} ~ {_deek.get('window_end', '')}** "
+        f"(댕기왕자 블로그 글 {_deek.get('collected_at', '')} 기준 48편 전수 확인). "
+        "작성일은 글 발행일이고, **블로그 위치는 그 글을 쓴 시점의 평가**라 현재 주가·앱 기준 위치와 다를 수 있습니다. "
+        "‘무릎 아래’는 바닥·발목·무릎 아래/이하를 뜻하며, 허벅지·허리·어깨·상투(무릎 위)는 제외했습니다."
+    )
+    st.markdown(f"원문 블로그: [{DEEK_SOURCE_URL}]({DEEK_SOURCE_URL}) · 투자 권유가 아닌 기록 정리입니다.")
+
+    _grp_counts = {}
+    for _r in _items:
+        _grp_counts[_r.get("zone_group", "")] = _grp_counts.get(_r.get("zone_group", ""), 0) + 1
+    st.markdown(
+        " · ".join(
+            [
+                f"**무릎 아래 {len(_items)}종목**",
+                f"바닥 {_grp_counts.get('바닥', 0)}",
+                f"발목 {_grp_counts.get('발목', 0)}",
+                f"무릎 아래 {_grp_counts.get('무릎 아래', 0)}",
+                f"(참고: 무릎 위/부근 {len(_boundary)}종목)",
+            ]
+        )
+    )
+
+    col_z, col_q = st.columns([1.4, 1.8])
+    with col_z:
+        zone_opt = st.selectbox(
+            "위치 구분",
+            ["전체", "바닥·발목", "무릎 아래", "바닥", "발목"],
+            index=0,
+            help="블로그 본문에 적힌 위치 표현으로 나눕니다. ‘발목 통과’처럼 발목을 막 지나 무릎 아래에 있는 종목은 발목으로 묶었습니다.",
+        )
+    with col_q:
+        q_deek = st.text_input("종목명·종목코드 검색", value="", placeholder="예: 현대차, 005380")
+
+    _filtered = filter_deekelly_items(_items, zone_opt, q_deek)
+    _rows = deekelly_rows(_filtered)
+
+    if not _rows:
+        st.info("조건에 맞는 종목이 없습니다. 위치 구분이나 검색어를 바꿔 보세요.")
+    else:
+        _df = pd.DataFrame(_rows, columns=DEEK_COLUMNS)
+        st.dataframe(
+            _df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "작성일": st.column_config.TextColumn("작성일", width="small"),
+                "종목명": st.column_config.TextColumn("종목명", width="small"),
+                "코드": st.column_config.TextColumn("코드", width="small"),
+                "시장": st.column_config.TextColumn("시장", width="small"),
+                "블로그 위치": st.column_config.TextColumn("블로그 위치", width="small"),
+                "위치 구분": st.column_config.TextColumn("위치 구분", width="small"),
+                "상승여력/목표가": st.column_config.TextColumn("상승여력/목표가", width="medium"),
+                "핵심 요약": st.column_config.TextColumn("핵심 요약", width="large"),
+                "글 제목": st.column_config.TextColumn("글 제목", width="medium"),
+                "원문": st.column_config.LinkColumn("원문", display_text="블로그 열기", width="small"),
+            },
+        )
+
+        _names = [r["종목명"] for r in _rows]
+        pick_deek = st.selectbox("바로 차트로 볼 종목 선택", _names, key="deek_pick")
+        _sel = next((r for r in _filtered if r.get("name") == pick_deek), None)
+        _c1, _c2 = st.columns([1.1, 3.0])
+        with _c1:
+            st.button(
+                "선택 종목 차트 열기",
+                on_click=set_selected_stock,
+                args=(pick_deek,),
+                type="primary",
+                use_container_width=True,
+            )
+        with _c2:
+            if _sel:
+                _pos = deekelly_current_position(_sel.get("code", ""), _sel.get("name", ""), _sel.get("market", "KOSPI"))
+                if _pos:
+                    st.caption(
+                        f"현재 앱 기준(일봉): 현재가 {_pos['현재가']:,}원 · 무릎 {_pos['무릎']:,}원 · "
+                        f"무릎 대비 **{_pos['무릎 대비(%)']:+.1f}%** — "
+                        f"블로그 작성일 {_sel.get('date', '')} 기준 위치: ‘{_sel.get('zone', '')}’. "
+                        "지금 위치는 달라졌을 수 있으니 차트로 확인하세요."
+                    )
+                else:
+                    st.caption(
+                        f"블로그 작성일 {_sel.get('date', '')} 기준 위치: ‘{_sel.get('zone', '')}’. "
+                        "현재가·무릎 계산은 지금 불러오지 못했습니다(차트 탭에서 종목을 열어 확인)."
+                    )
+
+    with st.expander(f"무릎 위·부근으로 분류해 제외한 종목 ({len(_boundary)})"):
+        st.caption(
+            "같은 기간 글에서 위치가 허벅지·무릎 통과·상투권 등 **무릎 위**로 언급됐거나, "
+            "무릎 아래로 내려오는 조건만 제시된 종목입니다. 목록에는 넣지 않고 참고로만 남깁니다."
+        )
+        if _boundary:
+            _bdf = pd.DataFrame(
+                [
+                    {
+                        "작성일": r.get("date", ""),
+                        "종목명": r.get("name", ""),
+                        "코드": r.get("code", ""),
+                        "블로그 위치": r.get("zone", ""),
+                        "상승여력/목표가": r.get("upside", ""),
+                        "핵심 요약": r.get("summary", ""),
+                        "원문": r.get("url", ""),
+                    }
+                    for r in _boundary
+                ]
+            ).sort_values("작성일", ascending=False)
+            st.dataframe(
+                _bdf,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "핵심 요약": st.column_config.TextColumn("핵심 요약", width="large"),
+                    "원문": st.column_config.LinkColumn("원문", display_text="블로그 열기"),
+                },
+            )
+        if _indices:
+            st.markdown("**지수(종목 아님)**")
+            for r in sorted(_indices, key=lambda x: x.get("date", ""), reverse=True):
+                st.markdown(
+                    f"- {r.get('date', '')} **{r.get('name', '')}** — {r.get('zone', '')} "
+                    f"([{r.get('title', '')[:45]}…]({r.get('url', '')}))"
+                )

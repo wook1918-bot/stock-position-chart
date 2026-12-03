@@ -281,10 +281,10 @@ check("캡션에 흑자 기업 기준 표시",
 check("캡션에 영업이익 표시",
       any(c.startswith("초기 종목:") and "영업이익" in c for c in caps),
       [c for c in caps if c.startswith("초기 종목:")][:1])
-check("스캐너 탭 존재", len(at.tabs) == 2, len(at.tabs))
+check("스캐너 탭 존재", "🔍 무릎 아래 종목 스캐너" in [t.label for t in at.tabs], [t.label for t in at.tabs])
 
 # 사이드바에서 종목을 바꾸면 캡션이 사라지는지
-at.text_input[0].set_value("삼성전자").run()
+next(t for t in at.text_input if t.label == "종목명·종목코드·지수").set_value("삼성전자").run()
 check("종목 변경 후 예외 없음", not at.exception, [e.value for e in at.exception])
 caps2 = [c.value for c in at.caption]
 check("종목 변경 후 자동 선정 캡션 사라짐", not any(c.startswith("초기 종목:") for c in caps2))

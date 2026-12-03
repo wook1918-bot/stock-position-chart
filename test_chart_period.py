@@ -6,6 +6,8 @@ Streamlit AppTest로 실제 앱을 실행해 그려진 Plotly 차트 스펙에�
 실행: python test_chart_period.py
 """
 import json
+import math
+import re
 from datetime import datetime
 
 from streamlit.testing.v1 import AppTest
@@ -29,6 +31,14 @@ def radio_by_label(at, label):
     raise AssertionError(f"'{label}' 라디오 없음: {[r.label for r in at.radio]}")
 
 
+def query_box(at):
+    """사이드바 종목 조회 입력칸(라벨로 찾아 탭이 늘어도 안전하게)."""
+    for t in at.text_input:
+        if t.label == "종목명·종목코드·지수":
+            return t
+    raise AssertionError(f"종목 조회 입력칸 없음: {[t.label for t in at.text_input]}")
+
+
 def chart_spec(at):
     charts = at.get("plotly_chart")
     assert len(charts) == 1, f"차트 개수 {len(charts)}"
@@ -39,7 +49,7 @@ def chart_spec(at):
 def check(query, tf, period):
     at = AppTest.from_file("app.py", default_timeout=240).run()
     assert not at.exception, [e.value for e in at.exception]
-    at.text_input[0].set_value(query).run()
+    query_box(at).set_value(query).run()
     radio_by_label(at, "봉 구분").set_value(tf)
     radio_by_label(at, "조회 기간").set_value(period)
     at.run()
@@ -48,6 +58,20 @@ def check(query, tf, period):
     fig = chart_spec(at)
     candle = fig["data"][0]
     xs = candle["x"]
+
+    # 현재가 빨간 점선 라벨: 숫자가 함께 찍히고, 로그축 위치(log10)가 마지막 종가와 맞는지
+    annos = fig["layout"].get("annotations", [])
+    price_annos = [
+        a for a in annos
+        if a.get("text", "").replace("<b>", "").replace("</b>", "").startswith("현재")
+    ]
+    assert price_annos, [a.get("text") for a in annos]
+    pa = price_annos[0]
+    assert pa.get("xref") == "x domain" and pa.get("xanchor") == "right", pa
+    # candlestick 값은 bdata로 인코딩돼 있으므로 현재가는 지표 카드에서 읽는다
+    last_close = float(re.sub(r"[^\d.]", "", at.metric[0].value))
+    assert abs(float(pa["y"]) - math.log10(last_close)) < 1e-6, (pa["y"], last_close)
+    print(f"  현재가 라벨: {pa['text']} · y=log10({last_close:,.0f})")
     first, last = xs[0], xs[-1]
     want = EXPECT_BARS[(tf, period)]
 
@@ -89,7 +113,7 @@ if __name__ == "__main__":
 
     # 상장 이력이 짧은 종목(2022-01 상장): 요청 봉수보다 데이터가 적어도 오류 없이 전체 표시
     at = AppTest.from_file("app.py", default_timeout=240).run()
-    at.text_input[0].set_value("373220").run()   # LG에너지솔루션
+    query_box(at).set_value("373220").run()   # LG에너지솔루션
     radio_by_label(at, "조회 기간").set_value("5년")
     at.run()
     assert not at.exception, [e.value for e in at.exception]
@@ -100,5 +124,7 @@ if __name__ == "__main__":
     print(f"  캔들 {len(xs)}봉 · X축 눈금 {len(fig['layout']['xaxis'].get('ticktext', []))}개")
     assert len(xs) < 1250, len(xs)
     assert 5 <= len(fig["layout"]["xaxis"]["tickvals"]) <= 8
+    annos = fig["layout"].get("annotations", [])
+    assert any("현재가" in a.get("text", "") for a in annos), [a.get("text") for a in annos]
 
     print("\n모든 검증 통과")

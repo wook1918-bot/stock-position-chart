@@ -99,7 +99,7 @@ def to_num(s):
 
 for query in ["삼성전자", "신세계"]:
     at = AppTest.from_file("app.py", default_timeout=300).run()
-    at.text_input[0].set_value(query).run()
+    next(t for t in at.text_input if t.label == "종목명·종목코드·지수").set_value(query).run()
     check(f"[{query}] 앱 실행 예외 없음", not at.exception, [e.value for e in at.exception])
     tbl = scenario_table(at)
     check(f"[{query}] 3시나리오 표 존재", tbl is not None and len(tbl) == 3)
