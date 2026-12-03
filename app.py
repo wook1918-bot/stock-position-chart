@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import re
+import threading
 import urllib.parse
 import numpy as np
 import pandas as pd
@@ -23,6 +24,20 @@ st.caption(
 )
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+# 스레드별 HTTP 세션을 재사용해 TLS 핸드셰이크를 줄인다.
+# (스캐너 100종목·초기 종목 자동 선정처럼 짧은 요청을 많이 보낼 때 체감 속도 차이가 크다)
+_HTTP = threading.local()
+
+
+def http_get(url: str, timeout: int = 15):
+    """스레드 로컬 Session으로 GET. 연결을 재사용한다."""
+    sess = getattr(_HTTP, "session", None)
+    if sess is None:
+        sess = _HTTP.session = requests.Session()
+        sess.headers.update(HEADERS)
+    return sess.get(url, timeout=timeout)
+
 
 # ── 단계 정의 ───────────────────────────────────────────────────────────────
 # 댕기왕자 블로그 차트 34개 지점(12종목) 대조로 역산한 계수.
@@ -170,7 +185,7 @@ def fetch_ohlcv(code: str, timeframe: str = "day", years: int = 8) -> pd.DataFra
         f"https://api.finance.naver.com/siseJson.naver?symbol={code}"
         f"&requestType=1&startTime={start_dt}&endTime={end_dt}&timeframe={timeframe}"
     )
-    resp = requests.get(url, headers=HEADERS, timeout=15)
+    resp = http_get(url, timeout=15)
     rows = re.findall(
         r'\["(\d{8})",\s*([\d.]+),\s*([\d.]+),\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)',
         resp.text,
@@ -184,23 +199,27 @@ def fetch_ohlcv(code: str, timeframe: str = "day", years: int = 8) -> pd.DataFra
     return df
 
 
-def compute_indicators(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+def compute_indicators(df: pd.DataFrame, timeframe: str, light: bool = False) -> pd.DataFrame:
     """주가위치 밴드 계산.
 
     기준선(무릎) = 1.05 × (고가 120봉 평균)^0.30 × (고가 650봉 평균)^0.70
     단계 = 기준선 × exp(z × s),  s = clip(0.44 + 0.30×(연변동성-0.5), 0.25, 0.75)
     (주봉은 봉 수를 1/5로 환산: 24/130봉, 변동성 52봉)
+
+    light=True면 차트 보조지표(이동평균·Stochastics)를 건너뛰고 밴드만 계산한다.
+    무릎·단계 값은 light=False와 완전히 같고, 다수 종목 위치만 빠르게 훑을 때 쓴다.
     """
     df = df.copy()
-    for n in [5, 20, 40, 50, 60, 120]:
-        df[f"sma_{n}"] = df["close"].rolling(n).mean()
-        df[f"vsma_{n}"] = df["volume"].rolling(n).mean()
+    if not light:
+        for n in [5, 20, 40, 50, 60, 120]:
+            df[f"sma_{n}"] = df["close"].rolling(n).mean()
+            df[f"vsma_{n}"] = df["volume"].rolling(n).mean()
 
-    hh = df["high"].rolling(12).max()
-    ll = df["low"].rolling(12).min()
-    fast_k = np.where(hh == ll, 50.0, (df["close"] - ll) / (hh - ll) * 100.0)
-    df["slow_k"] = pd.Series(fast_k).rolling(5).mean()
-    df["slow_d"] = df["slow_k"].rolling(5).mean()
+        hh = df["high"].rolling(12).max()
+        ll = df["low"].rolling(12).min()
+        fast_k = np.where(hh == ll, 50.0, (df["close"] - ll) / (hh - ll) * 100.0)
+        df["slow_k"] = pd.Series(fast_k).rolling(5).mean()
+        df["slow_d"] = df["slow_k"].rolling(5).mean()
 
     short_n = BASE_SHORT if timeframe == "day" else max(6, BASE_SHORT // 5)
     long_n = BASE_LONG if timeframe == "day" else max(30, BASE_LONG // 5)
@@ -226,8 +245,11 @@ def compute_indicators(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=3600)
-def fetch_top_market_stocks(market: str = "ALL", pages_per_market: int = 2):
-    """Fetch top market-cap stocks from Naver mobile stock JSON API (50 items per page)."""
+def _fetch_market_rank(market: str = "ALL", pages_per_market: int = 2):
+    """네이버 시가총액 순위 원본. (코드, 종목명, 시장, 종류) 튜플 목록.
+
+    종류(stockEndType)는 일반 주식이면 'stock', ETF·ETN이면 'etf'/'etn' 등이다.
+    """
     mkts = ["KOSPI", "KOSDAQ"] if market == "ALL" else [market]
     seen = set()
     stocks = []
@@ -238,10 +260,17 @@ def fetch_top_market_stocks(market: str = "ALL", pages_per_market: int = 2):
             for it in data.get("stocks", []):
                 code = str(it.get("itemCode", "")).strip()
                 name = str(it.get("stockName", "")).strip()
+                kind = str(it.get("stockEndType") or "").strip().lower()
                 if re.fullmatch(r"\d{6}", code) and name and code not in seen:
                     seen.add(code)
-                    stocks.append((code, name, m_name))
+                    stocks.append((code, name, m_name, kind))
     return stocks
+
+
+@st.cache_data(ttl=3600)
+def fetch_top_market_stocks(market: str = "ALL", pages_per_market: int = 2):
+    """Fetch top market-cap stocks from Naver mobile stock JSON API (50 items per page)."""
+    return [(c, n, m) for c, n, m, _ in _fetch_market_rank(market, pages_per_market)]
 
 
 # ── 연간 실적·밸류에이션 ──────────────────────────────────────────────
@@ -695,12 +724,107 @@ def analyze_single_stock(item):
         return None
 
 
+# ── 초기 화면 기본 종목: 코스피 최저 위치 자동 선정 ────────────────────────
+# 첫 화면은 "코스피 중 현재 주가 위치가 가장 낮은 종목"으로 연다. 코스피 시가총액
+# 상위 100종목 중 일반 주식(ETF·ETN·스팩·우선주 제외)의 무릎 대비 괴리율
+# (현재가/무릎-1)을 병렬 계산해 가장 낮은 종목을 고르고, 실패하면 기존
+# 기본값(신세계)으로 안전하게 되돌린다.
+DEFAULT_STOCK = "신세계"
+LOWEST_SCAN_PAGES = 2            # 시장별 50종목 × 2페이지 = 코스피 상위 100종목
+LOWEST_SCAN_WORKERS = 24
+LOWEST_PICK_TTL = 1800           # 30분 캐시
+
+_PREFERRED_NAME_RE = re.compile(r"\d?우[BC]?$")
+
+
+def is_common_stock_name(name: str) -> bool:
+    """일반 주식이 아닌 이름(우선주·스팩)을 걸러낸다."""
+    nm = (name or "").strip()
+    if not nm or "스팩" in nm:
+        return False
+    return not _PREFERRED_NAME_RE.search(nm)
+
+
+@st.cache_data(ttl=LOWEST_PICK_TTL, show_spinner=False)
+def fetch_top_kospi_common_stocks(pages: int = LOWEST_SCAN_PAGES) -> list:
+    """코스피 시가총액 상위 일반 주식 (코드, 종목명, 시장)."""
+    return [
+        (c, n, m) for c, n, m, kind in _fetch_market_rank("KOSPI", pages)
+        if kind == "stock" and is_common_stock_name(n)
+    ]
+
+
+def stock_position(code: str, name: str, market: str = "KOSPI"):
+    """한 종목의 현재가·무릎·무릎 대비 괴리율(%). 계산 불가면 None.
+
+    스캐너의 analyze_single_stock과 달리 무릎 위 종목도 그대로 돌려준다
+    (시장 전체가 무릎 위일 때도 가장 낮은 종목을 고를 수 있게).
+    """
+    try:
+        df = fetch_ohlcv(code, "day", years=4)
+        if df.empty or len(df) < 320:
+            return None
+        df = compute_indicators(df, "day", light=True)
+        last = df.iloc[-1]
+        cur_p = float(last["close"])
+        knee = float(last["무릎(파랑)"])
+        if not np.isfinite(cur_p) or not np.isfinite(knee) or cur_p <= 0 or knee <= 0:
+            return None
+        gap = (cur_p / knee - 1) * 100.0
+        return {
+            "종목명": name,
+            "코드": code,
+            "시장": market,
+            "현재가": int(round(cur_p)),
+            "무릎": int(round(knee)),
+            "무릎 대비(%)": round(gap, 1),
+            "_gap": gap,
+        }
+    except Exception:
+        return None
+
+
+def lowest_position_stock(stocks: list, max_workers: int = LOWEST_SCAN_WORKERS):
+    """여러 종목 중 무릎 대비 괴리율이 가장 낮은(가장 아래에 있는) 종목."""
+    if not stocks:
+        return None
+    best = None
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = [ex.submit(stock_position, c, n, m) for c, n, m in stocks]
+        for f in as_completed(futures):
+            try:
+                r = f.result()
+            except Exception:
+                continue
+            if r is None:
+                continue
+            if best is None or r["_gap"] < best["_gap"]:
+                best = r
+    return best
+
+
+@st.cache_data(ttl=LOWEST_PICK_TTL, show_spinner=False)
+def get_lowest_kospi_stock():
+    """코스피 중 현재가가 무릎 대비 가장 낮은 종목. 실패하면 None(=기본값 사용)."""
+    try:
+        return lowest_position_stock(fetch_top_kospi_common_stocks(LOWEST_SCAN_PAGES))
+    except Exception:
+        return None
+
+
 if "selected_query" not in st.session_state:
-    st.session_state["selected_query"] = "신세계"
+    with st.spinner("코스피에서 가장 위치가 낮은 종목을 찾는 중..."):
+        auto_pick = get_lowest_kospi_stock()
+    if auto_pick:
+        st.session_state["selected_query"] = auto_pick["종목명"]
+        st.session_state["auto_pick"] = auto_pick
+    else:
+        st.session_state["selected_query"] = DEFAULT_STOCK
 
 
 def set_selected_stock(stock_name: str):
     st.session_state["selected_query"] = stock_name
+    st.session_state.pop("auto_pick", None)
 
 
 with st.sidebar:
@@ -733,6 +857,14 @@ with tab_chart:
     )
     bars = PERIOD_BARS[timeframe][period_label]
     q_now = st.session_state["selected_query"].strip()
+    auto_pick = st.session_state.get("auto_pick")
+    if auto_pick and q_now == auto_pick["종목명"]:
+        st.caption(
+            f"초기 종목: 코스피 시가총액 상위 일반 종목 {LOWEST_SCAN_PAGES * 50}개 중 "
+            f"무릎(파랑) 대비 가장 낮은 **{auto_pick['종목명']}**"
+            f"({auto_pick['무릎 대비(%)']:+.1f}%, 현재가 {auto_pick['현재가']:,}원 · "
+            f"무릎 {auto_pick['무릎']:,}원)을 자동 선택했습니다. 사이드바에서 종목을 바꿀 수 있습니다."
+        )
     if q_now:
         code, name = search_stock(q_now)
         if not code:
