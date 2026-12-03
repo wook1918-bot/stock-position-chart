@@ -251,19 +251,36 @@ def _fetch_market_rank(market: str = "ALL", pages_per_market: int = 2):
     종류(stockEndType)는 일반 주식이면 'stock', ETF·ETN이면 'etf'/'etn' 등이다.
     """
     mkts = ["KOSPI", "KOSDAQ"] if market == "ALL" else [market]
+
+    def fetch_page(m_name: str, page: int) -> list:
+        url = f"https://m.stock.naver.com/api/stocks/marketValue/{m_name}?page={page}&pageSize=50"
+        return http_get(url, timeout=10).json().get("stocks", []) or []
+
+    # 코스피·코스닥 × 페이지 요청을 병렬로(순차 4회면 이 단계에서만 3초 이상 쓴다)
+    jobs = [(m_name, page) for m_name in mkts for page in range(1, pages_per_market + 1)]
+    pages_data, errors = {}, []
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(jobs)))) as ex:
+        futures = {ex.submit(fetch_page, m_name, page): (m_name, page) for m_name, page in jobs}
+        for f in as_completed(futures):
+            key = futures[f]
+            try:
+                pages_data[key] = f.result()
+            except Exception as e:  # 한 페이지라도 실패하면 기존처럼 전체 실패로 보인다
+                pages_data[key] = []
+                errors.append(e)
+    if errors:
+        raise errors[0]
+
     seen = set()
     stocks = []
-    for m_name in mkts:
-        for page in range(1, pages_per_market + 1):
-            url = f"https://m.stock.naver.com/api/stocks/marketValue/{m_name}?page={page}&pageSize=50"
-            data = requests.get(url, headers=HEADERS, timeout=10).json()
-            for it in data.get("stocks", []):
-                code = str(it.get("itemCode", "")).strip()
-                name = str(it.get("stockName", "")).strip()
-                kind = str(it.get("stockEndType") or "").strip().lower()
-                if re.fullmatch(r"\d{6}", code) and name and code not in seen:
-                    seen.add(code)
-                    stocks.append((code, name, m_name, kind))
+    for m_name, page in jobs:
+        for it in pages_data.get((m_name, page), []):
+            code = str(it.get("itemCode", "")).strip()
+            name = str(it.get("stockName", "")).strip()
+            kind = str(it.get("stockEndType") or "").strip().lower()
+            if re.fullmatch(r"\d{6}", code) and name and code not in seen:
+                seen.add(code)
+                stocks.append((code, name, m_name, kind))
     return stocks
 
 
@@ -724,15 +741,22 @@ def analyze_single_stock(item):
         return None
 
 
-# ── 초기 화면 기본 종목: 코스피 최저 위치 자동 선정 ────────────────────────
-# 첫 화면은 "코스피 중 현재 주가 위치가 가장 낮은 종목"으로 연다. 코스피 시가총액
-# 상위 100종목 중 일반 주식(ETF·ETN·스팩·우선주 제외)의 무릎 대비 괴리율
-# (현재가/무릎-1)을 병렬 계산해 가장 낮은 종목을 고르고, 실패하면 기존
-# 기본값(신세계)으로 안전하게 되돌린다.
+# ── 초기 화면 기본 종목: 코스피·코스닥 '흑자 기업 중' 최저 위치 자동 선정 ──────
+# 첫 화면은 "코스피·코스닥 흑자 기업 중 현재 주가 위치가 가장 낮은 종목"으로 연다.
+# 코스피·코스닥 시가총액 상위 100종목씩(시장별 50종목 × 2페이지)에서 일반 주식
+# (ETF·ETN·스팩·우선주 제외)의 무릎 대비 괴리율(현재가/무릎-1)을 병렬 계산해 낮은
+# 순으로 정렬한 뒤, 낮은 종목부터 소규모 배치(5개)로 최근 연간 영업이익을 조회해
+# 첫 흑자 종목에서 멈춘다(전 종목 재무를 긁지 않아 빠르다). 흑자를 하나도 못 찾거나
+# 재무 조회가 모두 실패하면 흑자 필터 없이 가장 낮은 종목으로, 그것도 실패하면
+# 기존 기본값(신세계)으로 돌린다.
 DEFAULT_STOCK = "신세계"
-LOWEST_SCAN_PAGES = 2            # 시장별 50종목 × 2페이지 = 코스피 상위 100종목
-LOWEST_SCAN_WORKERS = 24
+LOWEST_SCAN_PAGES = 2            # 시장별 50종목 × 2페이지 = 시장당 상위 100종목
+LOWEST_SCAN_MARKETS = 2          # 코스피 + 코스닥
+LOWEST_SCAN_COUNT = LOWEST_SCAN_PAGES * 50 * LOWEST_SCAN_MARKETS
+LOWEST_SCAN_WORKERS = 32
 LOWEST_PICK_TTL = 1800           # 30분 캐시
+PROFIT_CHECK_BATCH = 5           # 흑자 확인 재무 조회 배치 크기
+MARKET_LABELS = {"KOSPI": "코스피", "KOSDAQ": "코스닥"}
 
 _PREFERRED_NAME_RE = re.compile(r"\d?우[BC]?$")
 
@@ -746,10 +770,13 @@ def is_common_stock_name(name: str) -> bool:
 
 
 @st.cache_data(ttl=LOWEST_PICK_TTL, show_spinner=False)
-def fetch_top_kospi_common_stocks(pages: int = LOWEST_SCAN_PAGES) -> list:
-    """코스피 시가총액 상위 일반 주식 (코드, 종목명, 시장)."""
+def fetch_top_common_stocks(market: str = "ALL", pages: int = LOWEST_SCAN_PAGES) -> list:
+    """시가총액 상위 일반 주식 (코드, 종목명, 시장).
+
+    market='ALL'이면 코스피·코스닥을 각각 pages 페이지(50종목씩)만큼 가져온다.
+    """
     return [
-        (c, n, m) for c, n, m, kind in _fetch_market_rank("KOSPI", pages)
+        (c, n, m) for c, n, m, kind in _fetch_market_rank(market, pages)
         if kind == "stock" and is_common_stock_name(n)
     ]
 
@@ -784,11 +811,11 @@ def stock_position(code: str, name: str, market: str = "KOSPI"):
         return None
 
 
-def lowest_position_stock(stocks: list, max_workers: int = LOWEST_SCAN_WORKERS):
-    """여러 종목 중 무릎 대비 괴리율이 가장 낮은(가장 아래에 있는) 종목."""
+def all_stock_positions(stocks: list, max_workers: int = LOWEST_SCAN_WORKERS) -> list:
+    """여러 종목의 위치(현재가·무릎·괴리율)를 병렬 계산해 성공한 것만 모은다."""
     if not stocks:
-        return None
-    best = None
+        return []
+    rows = []
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         futures = [ex.submit(stock_position, c, n, m) for c, n, m in stocks]
         for f in as_completed(futures):
@@ -796,25 +823,118 @@ def lowest_position_stock(stocks: list, max_workers: int = LOWEST_SCAN_WORKERS):
                 r = f.result()
             except Exception:
                 continue
-            if r is None:
-                continue
-            if best is None or r["_gap"] < best["_gap"]:
-                best = r
-    return best
+            if r is not None:
+                rows.append(r)
+    return rows
+
+
+def lowest_position_stock(stocks: list, max_workers: int = LOWEST_SCAN_WORKERS):
+    """여러 종목 중 무릎 대비 괴리율이 가장 낮은(가장 아래에 있는) 종목."""
+    rows = all_stock_positions(stocks, max_workers)
+    if not rows:
+        return None
+    return min(rows, key=lambda r: r["_gap"])
 
 
 @st.cache_data(ttl=LOWEST_PICK_TTL, show_spinner=False)
-def get_lowest_kospi_stock():
-    """코스피 중 현재가가 무릎 대비 가장 낮은 종목. 실패하면 None(=기본값 사용)."""
+def fetch_latest_annual_op(code: str) -> float:
+    """네이버 연간 실적의 최근 실적(비컨센서스) 연도 영업이익(억원). 없으면 NaN.
+
+    흑자 판별만 필요하므로 연간 실적 API에서 '영업이익' 행과 연도 목록만 읽는다.
+    """
+    if not code or is_index(code):
+        return np.nan
     try:
-        return lowest_position_stock(fetch_top_kospi_common_stocks(LOWEST_SCAN_PAGES))
+        url = f"https://m.stock.naver.com/api/stock/{code}/finance/annual"
+        resp = http_get(url, timeout=10)
+        if resp.status_code != 200:
+            return np.nan
+        fi = (resp.json() or {}).get("financeInfo") or {}
+    except Exception:
+        return np.nan
+
+    keys, is_actual = [], []
+    for c in fi.get("trTitleList") or []:
+        k = str(c.get("key") or "").strip()
+        if not k:
+            continue
+        keys.append(k)
+        is_actual.append(str(c.get("isConsensus", "N")).upper() != "Y")
+    if not keys:
+        return np.nan
+    cells = {}
+    for r in fi.get("rowList") or []:
+        if r.get("title") == "영업이익":
+            cells = r.get("columns") or {}
+            break
+    for i in range(len(keys) - 1, -1, -1):  # 최근 실적 연도부터 거꾸로
+        if not is_actual[i]:
+            continue
+        v = _to_num(cells.get(keys[i]))
+        if np.isfinite(v):
+            return float(v)
+    return np.nan
+
+
+def pick_lowest_profitable(positions: list, batch_size: int = PROFIT_CHECK_BATCH):
+    """무릎 대비 가장 낮은 종목부터 흑자(최근 연간 영업이익 > 0)인 첫 종목을 고른다.
+
+    괴리율 오름차순으로 batch_size개씩 묶어 재무를 병렬 조회하고, 배치 안에서도
+    괴리율이 가장 낮은 흑자 종목을 골라 반환한다. 흑자가 없으면 None.
+    (재무 조회가 실패한 종목은 흑자로 확인되지 않으므로 건너뛴다)
+    """
+    if not positions:
+        return None
+    ordered = sorted(positions, key=lambda r: r["_gap"])
+    for start in range(0, len(ordered), batch_size):
+        batch = ordered[start:start + batch_size]
+        ops = {}
+        with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+            futures = {ex.submit(fetch_latest_annual_op, r["코드"]): r["코드"] for r in batch}
+            for f in as_completed(futures):
+                c = futures[f]
+                try:
+                    ops[c] = f.result()
+                except Exception:
+                    ops[c] = np.nan
+        for r in batch:  # 배치 안에서도 괴리율 낮은 순서 유지
+            op = ops.get(r["코드"], np.nan)
+            if pd.notna(op) and op > 0:
+                return {**r, "흑자": True, "영업이익(억)": int(round(float(op)))}
+    return None
+
+
+@st.cache_data(ttl=LOWEST_PICK_TTL, show_spinner=False)
+def get_lowest_market_stock(market: str = "ALL"):
+    """코스피·코스닥 흑자 기업 중 현재가가 무릎 대비 가장 낮은 종목.
+
+    흑자를 하나도 확인하지 못하면 흑자 필터 없이 최저 위치 종목으로 대체하고,
+    위치 계산 자체가 실패하면 None(=기본값 사용)을 돌려준다.
+    반환 딕셔너리의 '흑자'는 흑자 필터가 실제로 적용됐는지를 뜻한다.
+    """
+    try:
+        positions = all_stock_positions(fetch_top_common_stocks(market, LOWEST_SCAN_PAGES))
     except Exception:
         return None
+    if not positions:
+        return None
+    try:
+        pick = pick_lowest_profitable(positions)
+    except Exception:
+        pick = None
+    if pick:
+        return {**pick, "후보수": len(positions)}
+    lowest = min(positions, key=lambda r: r["_gap"])
+    return {**lowest, "흑자": False, "영업이익(억)": None, "후보수": len(positions)}
+
+
+# 호환용 별칭(이전 이름으로 부르던 곳이 있어도 동작하게)
+get_lowest_kospi_stock = get_lowest_market_stock
 
 
 if "selected_query" not in st.session_state:
-    with st.spinner("코스피에서 가장 위치가 낮은 종목을 찾는 중..."):
-        auto_pick = get_lowest_kospi_stock()
+    with st.spinner("코스피·코스닥 흑자 기업 중 가장 위치가 낮은 종목을 찾는 중..."):
+        auto_pick = get_lowest_market_stock("ALL")
     if auto_pick:
         st.session_state["selected_query"] = auto_pick["종목명"]
         st.session_state["auto_pick"] = auto_pick
@@ -859,11 +979,25 @@ with tab_chart:
     q_now = st.session_state["selected_query"].strip()
     auto_pick = st.session_state.get("auto_pick")
     if auto_pick and q_now == auto_pick["종목명"]:
+        op = auto_pick.get("영업이익(억)")
+        mk = MARKET_LABELS.get(auto_pick.get("시장"), auto_pick.get("시장") or "")
+        mk_txt = f"{mk} · " if mk else ""
+        if auto_pick.get("흑자"):
+            basis = (
+                f"코스피·코스닥 시가총액 상위 일반 종목 {auto_pick.get('후보수', LOWEST_SCAN_COUNT)}개 중 "
+                f"최근 연간 영업이익이 흑자인 기업 가운데 무릎(파랑) 대비 가장 낮은"
+            )
+            op_txt = f" · 최근 영업이익 {op:,}억원" if op is not None else ""
+        else:
+            basis = (
+                f"코스피·코스닥 시가총액 상위 일반 종목 {auto_pick.get('후보수', LOWEST_SCAN_COUNT)}개 중 "
+                f"흑자 기업을 확인하지 못해 무릎(파랑) 대비 가장 낮은"
+            )
+            op_txt = ""
         st.caption(
-            f"초기 종목: 코스피 시가총액 상위 일반 종목 {LOWEST_SCAN_PAGES * 50}개 중 "
-            f"무릎(파랑) 대비 가장 낮은 **{auto_pick['종목명']}**"
-            f"({auto_pick['무릎 대비(%)']:+.1f}%, 현재가 {auto_pick['현재가']:,}원 · "
-            f"무릎 {auto_pick['무릎']:,}원)을 자동 선택했습니다. 사이드바에서 종목을 바꿀 수 있습니다."
+            f"초기 종목: {basis} **{auto_pick['종목명']}**({mk_txt}"
+            f"{auto_pick['무릎 대비(%)']:+.1f}%, 현재가 {auto_pick['현재가']:,}원 · "
+            f"무릎 {auto_pick['무릎']:,}원{op_txt})을 자동 선택했습니다. 사이드바에서 종목을 바꿀 수 있습니다."
         )
     if q_now:
         code, name = search_stock(q_now)
