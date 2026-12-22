@@ -441,6 +441,29 @@ def fetch_finance_summary(code: str) -> dict:
     ]
     net_to_op = float(np.clip(np.median(conv[-3:]), 0.0, 1.5)) if conv else np.nan
 
+    # 증분 영업이익률: 최근 2개 연속 확정 실적 연도(컨센서스(E) 제외) — Δ영업이익 ÷ Δ매출
+    # 두 연도 모두 매출액·영업이익이 있고 서로 연속된 연도일 때만 계산한다.
+    inc_pairs = [
+        i for i in range(n)
+        if is_actual[i]
+        and not np.isnan(raw["매출액"][i])
+        and not np.isnan(raw["영업이익"][i])
+    ]
+    incremental = None
+    if len(inc_pairs) >= 2:
+        i_cur, i_prev = inc_pairs[-1], inc_pairs[-2]
+        y_cur, y_prev = labels[i_cur][:4], labels[i_prev][:4]
+        if y_cur.isdigit() and y_prev.isdigit():
+            consecutive = int(y_cur) - int(y_prev) == 1
+        else:
+            consecutive = i_cur - i_prev == 1
+        if consecutive:
+            incremental = incremental_op_margin(
+                raw["매출액"][i_prev], raw["영업이익"][i_prev],
+                raw["매출액"][i_cur], raw["영업이익"][i_cur],
+                labels[i_prev], labels[i_cur],
+            )
+
     # 2026 컨센서스 매출 성장률(최근 실적 대비, 1년)
     # 컨센서스 매출이 최근 실적의 0.5~2배를 벗어나면 데이터 오류로 보고 쓰지 않는다.
     revenue_growth_cons = np.nan
@@ -495,6 +518,7 @@ def fetch_finance_summary(code: str) -> dict:
         "dividend_per_share": pick("주당배당금", latest_i),
         "shares_est": shares_est,
         "revenue_cagr": revenue_cagr,
+        "incremental": incremental,
         "net_to_op": net_to_op,
         "year_options": year_options,
         "default_year": default_year,
@@ -554,6 +578,47 @@ def annual_cagr(first_value, last_value, years) -> float:
         return ((last_value / first_value) ** (1 / years) - 1) * 100
     except (TypeError, ValueError):
         return float("nan")
+
+
+def incremental_op_margin(prev_rev, prev_op, rev, op,
+                          prev_label: str = "", cur_label: str = ""):
+    """최근 2개 연속 연간 실적의 증분 영업이익률(Δ영업이익 ÷ Δ매출 × 100).
+
+    매출 100원이 늘거나 줄 때 영업이익이 몇 원 변했는지(원/%)를 돌려준다.
+    값이 없거나(NaN·None) 매출 증감이 0이면 None.
+    - pct: 증분 영업이익률(%), 매출 증감 방향과 같은 방향이면 +.
+    - per_100: 매출 100원 증감당 영업이익 증감(원). 매출이 늘면 Δ영업이익÷Δ매출×100,
+      매출이 줄면 Δ영업이익÷|Δ매출|×100(매출 감소 방향에 따른 부호).
+    - text: 오해 없게 방향을 밝힌 표시 문장.
+    """
+    try:
+        vals = [float(v) for v in (prev_rev, prev_op, rev, op)]
+    except (TypeError, ValueError):
+        return None
+    if not all(np.isfinite(v) for v in vals):
+        return None
+    prev_rev, prev_op, rev, op = vals
+    d_rev = rev - prev_rev
+    d_op = op - prev_op
+    if d_rev == 0:
+        return None
+    direction = "up" if d_rev > 0 else "down"
+    pct = d_op / d_rev * 100.0
+    per_100 = d_op / abs(d_rev) * 100.0
+    if direction == "up":
+        text = f"매출 +100원당 영업이익 {per_100:+.1f}원 (증분 영업이익률 {pct:+.1f}%)"
+    else:
+        text = f"매출 감소 100원당 영업이익 {per_100:+.1f}원 (증분 영업이익률 {pct:+.1f}%)"
+    return {
+        "pct": pct,
+        "per_100": per_100,
+        "rev_delta": d_rev,
+        "op_delta": d_op,
+        "direction": direction,
+        "prev_label": str(prev_label or ""),
+        "label": str(cur_label or ""),
+        "text": text,
+    }
 
 
 def estimate_share_count(net_parent_eok, eps) -> float:
@@ -1321,6 +1386,36 @@ with tab_chart:
                         "100%를 크게 벗어나면 일회성 이익·손실을 의심하세요. 순현금·영업현금흐름은 이 데이터에 없어 아래 체크리스트로 확인합니다."
                     )
 
+                    # ── 증분 영업이익률 (매출 증감분이 영업이익으로 얼마나 이어졌나) ──
+                    inc = fin.get("incremental")
+                    st.markdown("**📈 증분 영업이익률 — 매출 증감분의 영업이익 기여**")
+                    s9, s10, s11, s12 = st.columns(4)
+                    if inc:
+                        inc_title = f"증분 영업이익률 ({inc['label']} vs {inc['prev_label']})"
+                        per_label = (
+                            "매출 +100원당 영업이익" if inc["direction"] == "up"
+                            else "매출 감소 100원당 영업이익"
+                        )
+                        s9.metric(inc_title, f"{inc['pct']:+.1f}%")
+                        s10.metric(per_label, f"{inc['per_100']:+.1f}원")
+                        s11.metric("매출 증감", f"{inc['rev_delta']:+,.0f}억원")
+                        s12.metric("영업이익 증감", f"{inc['op_delta']:+,.0f}억원")
+                        inc_caption = (
+                            f"{inc['text']}. 증분 영업이익률 = Δ영업이익 ÷ Δ매출 × 100으로, 매출 증감분 100원이 "
+                            "영업이익으로 얼마나 이어졌는지 보여 줍니다. 기존 영업이익률보다 낮아지고 있다면 "
+                            "마케팅비·물류비·환율·제품 믹스 중 어느 쪽 때문인지 아래 체크리스트 12번으로 확인하세요."
+                        )
+                    else:
+                        s9.metric("증분 영업이익률", "-")
+                        s10.metric("매출 100원당 영업이익", "-")
+                        s11.metric("매출 증감", "-")
+                        s12.metric("영업이익 증감", "-")
+                        inc_caption = (
+                            "증분 영업이익률 = Δ영업이익 ÷ Δ매출 × 100. 최근 2개 연속 확정 실적(컨센서스 제외)이 "
+                            "없거나 매출 증감이 0이면 '-'로 표시합니다."
+                        )
+                    st.caption(inc_caption)
+
                     # ── 3시나리오 적정주가 계산기 ─────────────────────────
                     st.subheader("🎯 3시나리오 적정주가 계산기 (댕기왕자 방식)")
                     year_opts = fin.get("year_options") or []
@@ -1509,6 +1604,16 @@ with tab_chart:
 - 기존 자산(위성 등)에 고객을 추가할 때 재제작비는 줄더라도 자산 수명·교체 투자(CAPEX)·발사비·운용비·보험료까지 회수되는 구조인가?
 - 그 반복 매출이 영업활동현금흐름 흑자 전환으로 이어지고 있는가?
 
+**12. 성장 기여도와 핵심 비용률**
+- 전체 매출 비중이 작아 보여도 매출 *증가분*이 어느 지역·제품·사업부에서 나오는지 확인했는가? (예: 해외 비중은 작아도 증가분의 대부분이 해외에서 발생)
+- 브랜드·제조사는 광고선전비율(매출 대비 %) 추이와 유입 고객의 재구매 여부, 유통사는 운반비율(운반비 증가액 vs 영업이익 증가액)과 매출총이익률(GPM)을 나란히 확인했는가?
+- 증분 영업이익률(Δ영업이익 ÷ Δ매출)이 기존 영업이익률보다 낮아지고 있다면, 마케팅비·물류비·환율·제품 믹스 중 어느 쪽 때문인지 구분했는가?
+
+**13. 영업현금흐름 착시·FCF·감가상각비**
+- 재고자산·매출채권이 줄어 영업활동현금흐름이 일시적으로 크게 좋아 보이는 착시(기말 출고·결제 타이밍)는 아닌가?
+- 영업활동현금흐름에서 유형·무형자산 취득액(CAPEX)을 뺀 **잉여현금흐름(FCF)**이 전년 대비 실제로 늘었는가?
+- 신규 설비·공장이 가동된 뒤 감가상각비 증가를 감당하고도 영업이익이 늘어나는 구조인가?
+
 > 최근 글에서 실제로 적용된 예: 에스엠 순현금 약 4,619억원(리스부채 964억 차감), 지니언스 영업현금흐름 적자,
 > 안랩 자사주 제외, 바이넥스 오송 공장 준공 2027-05-31로 지연·투자비 증가,
 > 가온전선 매출채권+재고가 총자산의 59.4%(약 1조229억원)·9월 누적 영업현금흐름 -1,589억원 유출·LS전선 그룹거래(누적 매출 6,205억·매입 6,519억),
@@ -1517,7 +1622,9 @@ with tab_chart:
 > 미래에셋벤처투자·아주IB투자 스페이스X 테마주(3분기 모두 영업적자, 보도된 약 40억 원은 과거 투자 원금으로 미래에셋그룹·증권 투자분과 구분,
 > 아주IB투자 '9293 Titans' 지분은 취득원가 약 39억 원→6월 말 장부가 약 491억 원이나 실제 매각·현금 회수 미확인, 실적이 아닌 기대감 선반영),
 > 쎄트렉아이 위성 영상 임대 반복 매출 확대 기대(SpaceEye-T 4개 권역 계약·증권가 추정 고객당 연 70억~80억 원)와
-> 위성 수명·교체 투자·발사비·보험·운용비 회수, 영업현금흐름 적자(운전자본) 흑자 전환 시점 확인 필요.
+> 위성 수명·교체 투자·발사비·보험·운용비 회수, 영업현금흐름 적자(운전자본) 흑자 전환 시점 확인 필요,
+> 푸드웰(2026-12-21): 해외 매출 비중은 약 31%지만 3분기 매출 증가분의 약 89%가 해외에서 발생. 3분기 누적 영업현금흐름이 128.6억 원 늘었으나 그중 약 85억 원(약 2/3)이 재고·매출채권 변동 효과였고, CAPEX 지출이 164.5억 원 더 늘어 FCF는 36억 원 감소(122.2억→86.3억 원). 4분기 연간 해외 매출과 새 설비 감가상각비 부담 확인 필요,
+> 에이피알·실리콘투(2026-12-21): 3분기 전년비 매출 100원 증가당 영업이익 증가는 에이피알 16.9원(매출 +3,872억·영익 +655억), 실리콘투 5.2원(매출 +1,250억·영익 +65억). 두 회사 모두 영업이익률이 하락했는데 에이피알은 광고선전비율 17.46%→20.95%(674억→1,619억 원, 환율 영향 병존), 실리콘투는 운반비 +71억 원(60억→132억 원)·매출총이익률 31.56%→28.70%.
                             """
                         )
                 elif not idx_flag:
