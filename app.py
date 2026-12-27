@@ -22,8 +22,9 @@ st.title("📊 주가위치분석시스템 차트 (KRX)")
 st.caption(
     "종목·지수 검색 차트(신호 마커 포함)와 '무릎(파랑) 아래' 저위치 종목 스캐너, "
     "댕기왕자 블로그가 '무릎 아래'라고 한 종목 정리를 제공합니다. "
-    "기준선은 고가 120일·650일 이동평균을 혼합(0.3/0.7)한 값이며, 단계는 댕기왕자 블로그 차트 대조로 "
-    "역산한 비율(바닥 0.20 ~ 상투 4.16)을 씁니다."
+    "기준선(무릎)은 고가 120일·650일 이동평균을 혼합(0.3/0.7)한 값에 1.05를 곱한 값이며, "
+    "각 단계는 기준선 × exp(z × s)로 계산합니다(z: 바닥 -1.62 ~ 상투 2.85, "
+    "s는 연변동성에 따라 0.25~0.75로 조정). 단계 계수는 댕기왕자 블로그 차트 대조로 역산한 값입니다."
 )
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -729,6 +730,89 @@ def describe_price_zone(price: float, row) -> str:
     return label
 
 
+# ── 매수·매도 행동 구간 (댕기왕자 투자 메뉴얼 기준) ─────────────────────────
+# 출처: https://blog.naver.com/deekelly/224280566920
+# 바닥·발목에서는 투자하지 않고, 매수는 무릎 통과 후 허벅지 전까지,
+# 보유는 어깨 이상까지, 어깨에서 분할 매도(70%), 상투에서 전량 매도가 원칙이다.
+ACTION_GUIDE = [
+    ("바닥 이하", "투자 제외", "바닥·발목 구간은 원칙적으로 투자하지 않음"),
+    ("바닥 ~ 발목 사이", "투자 제외", "바닥·발목 구간은 원칙적으로 투자하지 않음"),
+    ("발목 ~ 무릎 사이", "관찰 · 무릎 통과 대기", "무릎 통과와 지지 확인 후 매수 검토"),
+    ("무릎 ~ 허벅지 사이", "매수 구간", "무릎 통과 후 허벅지 전까지가 매수 허용 구간"),
+    ("허벅지 ~ 허리 사이", "보유 · 신규 매수 마감", "허벅지 위에서는 신규 매수 구간으로 보지 않음"),
+    ("허리 ~ 어깨 사이", "보유 · 비중 축소 준비", "어깨 도달 시 분할 매도 준비"),
+    ("어깨 ~ 상투 사이", "분할 매도 구간", "어깨에서 70% 매도, 상투에서 전량 매도가 원칙"),
+    ("상투 이상", "전량 매도 구간", "상투 이상은 대상투·광기 영역으로 봄"),
+]
+
+
+def classify_action(price: float, row):
+    """현재 위치를 메뉴얼 기준 행동 구간 (구간명, 행동, 설명)으로 돌려준다."""
+    zone = describe_price_zone(price, row)
+    for z_name, action, desc in ACTION_GUIDE:
+        if zone == z_name:
+            return zone, action, desc
+    return zone, "-", ""
+
+
+def knee_confirmed_cross(view: pd.DataFrame, confirm_bars: int = 5) -> pd.Series:
+    """무릎선 상향 통과 후 confirm_bars봉 연속 종가가 무릎선 위에 머문 지점.
+
+    블로그는 통과 후 지지 확인을 요구하지만 기간을 명시하지 않으므로,
+    확인 봉 수는 앱의 가정이다(일봉 5봉·주봉 2봉으로 호출).
+    마커는 확인이 끝난 봉에 찍는다.
+    """
+    above = view["close"] >= view["무릎(파랑)"]
+    cross = above & ~above.shift(1, fill_value=False)
+    out = pd.Series(False, index=view.index)
+    idx = list(view.index)
+    for pos, is_cross in enumerate(cross):
+        if not is_cross:
+            continue
+        end = pos + confirm_bars
+        if end <= len(view) and bool(above.iloc[pos:end].all()):
+            out.iloc[end - 1] = True
+    return out
+
+
+def support_break_markers(view: pd.DataFrame) -> pd.DataFrame:
+    """어깨/상투 도달 후 지지선(허벅지/허리)을 종가가 이탈한 지점.
+
+    메뉴얼: 어깨에서 70% 매도 후 조정 시 허벅지 이탈이면 남은 물량 전량 매도,
+    상투 후 하락 시 허리 이탈이면 정리. 각 지지선 이탈은 도달 이후 첫 이탈만 표시한다.
+    반환: date_str, low, label 컬럼 DataFrame.
+    """
+    rows = []
+    for peak_band, support_band, label in [
+        ("어깨(초록)", "허벅지(주황)", "지지 이탈 매도 (어깨 후 허벅지 이탈)"),
+        ("상투(빨강)", "허리(검정)", "지지 이탈 매도 (상투 후 허리 이탈)"),
+    ]:
+        reached = view["close"] >= view[peak_band]
+        if not reached.any():
+            continue
+        first_reach = int(reached.to_numpy().argmax())
+        after = view.iloc[first_reach + 1:]
+        broke = after["close"] < after[support_band]
+        if broke.any():
+            r = after[broke].iloc[0]
+            rows.append({"date_str": r["date_str"], "low": r["low"], "label": label})
+    return pd.DataFrame(rows)
+
+
+def is_faded_knee(view: pd.DataFrame) -> bool:
+    """상투·어깨를 찍고 내려와 무릎 아래에 있는 '가짜 무릎'인지.
+
+    메뉴얼: 상투 후 하락해 무릎에 닿은 것은 매수 자리가 아니라 에너지 소멸로 본다.
+    표시 구간 안에서 어깨 이상을 찍은 적이 있고 현재가가 무릎 아래면 True.
+    """
+    if view.empty:
+        return False
+    last = view.iloc[-1]
+    if pd.isna(last["무릎(파랑)"]) or last["close"] >= last["무릎(파랑)"]:
+        return False
+    return bool((view["close"] >= view["어깨(초록)"]).any())
+
+
 def enrich_scan_with_finance(rows: list):
     """무릎 아래로 걸러진 종목에만 연간 실적을 병렬 조회해 컬럼을 붙인다."""
     if not rows:
@@ -1156,15 +1240,31 @@ with tab_chart:
                 chg = (last["close"] - prev["close"]) / prev["close"] * 100.0
 
                 cur_p = last["close"]
-                zone = "바닥(빨강) 이하"
-                for b_name, _, _, _, _ in BAND_Z:
-                    if pd.notna(last[b_name]) and cur_p >= last[b_name]:
-                        zone = f"{b_name} 이상"
+                # 현재 위치는 구간명(예: 바닥 ~ 발목 사이)으로 표시하고,
+                # 바로 위 단계선까지의 거리도 함께 보여준다.
+                zone = describe_price_zone(cur_p, last)
+                _above = [
+                    (b_name.split("(")[0], float(last[b_name]))
+                    for b_name, _, _, _, _ in BAND_Z
+                    if pd.notna(last[b_name]) and cur_p < float(last[b_name])
+                ]
+                if _above:
+                    _hi_name, _hi_val = _above[0]
+                    zone = f"{zone} ({_hi_name} 대비 {(cur_p / _hi_val - 1.0) * 100.0:+.1f}%)"
 
-                c1, c2, c3 = st.columns(3)
+                _zone_name, _action, _action_desc = classify_action(cur_p, last)
+                c1, c2, c3, c4 = st.columns(4)
                 c1.metric(f"{name} ({code})", fmt_price(cur_p, idx_flag), f"{chg:+.2f}%")
                 c2.metric("현재 추정 위치", zone)
-                c3.metric("기준일", last["date_str"])
+                c3.metric("행동 구간 (메뉴얼 기준)", _action, _action_desc, delta_color="off")
+                c4.metric("기준일", last["date_str"])
+
+                if is_faded_knee(view):
+                    st.warning(
+                        "⚠️ 표시 구간에서 어깨 이상을 찍고 내려와 무릎 아래에 있습니다. "
+                        "메뉴얼에서는 상투 후 하락해 닿은 무릎을 매수 자리가 아닌 에너지 소멸로 봅니다. "
+                        "진짜 무릎은 오랜 바닥·발목 횡보 후 위로 통과하는 경우입니다."
+                    )
 
                 st.markdown("[⬇️ 아래 단계별 가격표로 바로 이동](#price-table)")
 
@@ -1173,6 +1273,27 @@ with tab_chart:
                     vertical_spacing=0.03,
                     row_heights=[0.62, 0.19, 0.19],
                 )
+
+                # 매수 구간(무릎~허벅지)·매도 구간(어깨~상투) 음영
+                for _lo, _hi, _label, _rgba in [
+                    ("무릎(파랑)", "허벅지(주황)", "매수 구간", "rgba(0,160,60,0.10)"),
+                    ("어깨(초록)", "상투(빨강)", "분할·전량 매도 구간", "rgba(220,40,40,0.10)"),
+                ]:
+                    fig.add_trace(
+                        go.Scatter(
+                            x=view["date_str"], y=view[_hi], mode="lines",
+                            line=dict(width=0), showlegend=False, hoverinfo="skip",
+                        ),
+                        row=1, col=1,
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=view["date_str"], y=view[_lo], mode="lines",
+                            line=dict(width=0), fill="tonexty", fillcolor=_rgba,
+                            name=_label, hoverinfo="skip",
+                        ),
+                        row=1, col=1,
+                    )
 
                 fig.add_trace(
                     go.Candlestick(
@@ -1196,29 +1317,49 @@ with tab_chart:
                         row=1, col=1,
                     )
 
-                # Signal markers: Knee breakout & Top (Sangtoo) overheat
-                knee_cross = (view["close"].shift(1) < view["무릎(파랑)"].shift(1)) & (view["close"] >= view["무릎(파랑)"])
-                if knee_cross.any():
-                    pts = view[knee_cross]
+                # 매수·매도 마커 (메뉴얼 기준)
+                # 매수: 무릎선 통과 후 지지 확인(일봉 5봉·주봉 2봉 연속 종가 유지, 앱 가정)
+                _confirm = 5 if timeframe == "day" else 2
+                knee_ok = knee_confirmed_cross(view, _confirm)
+                if knee_ok.any():
+                    pts = view[knee_ok]
                     fig.add_trace(
                         go.Scatter(
                             x=pts["date_str"], y=pts["low"] * 0.95,
                             mode="markers",
-                            marker=dict(symbol="triangle-up", size=10, color="#ff0000"),
-                            name="무릎통과신호",
+                            marker=dict(symbol="triangle-up", size=11, color="#00a03c"),
+                            name="매수 검토 (무릎 통과 확인)",
                         ),
                         row=1, col=1,
                     )
 
-                top_cross = (view["high"] >= view["상투(빨강)"])
-                if top_cross.any():
-                    pts = view[top_cross]
+                # 매도: 어깨선·상투선 종가 상향 통과 지점
+                for _band, _label, _color in [
+                    ("어깨(초록)", "분할 매도 시작 (어깨 도달)", "#ff7f00"),
+                    ("상투(빨강)", "전량 매도 구간 (상투 도달)", "#d62828"),
+                ]:
+                    _above = view["close"] >= view[_band]
+                    _cross = _above & ~_above.shift(1, fill_value=False)
+                    if _cross.any():
+                        pts = view[_cross]
+                        fig.add_trace(
+                            go.Scatter(
+                                x=pts["date_str"], y=pts["high"] * 1.05,
+                                mode="markers",
+                                marker=dict(symbol="triangle-down", size=11, color=_color),
+                                name=_label,
+                            ),
+                            row=1, col=1,
+                        )
+
+                _breaks = support_break_markers(view)
+                for _label, _grp in _breaks.groupby("label") if not _breaks.empty else []:
                     fig.add_trace(
                         go.Scatter(
-                            x=pts["date_str"], y=pts["high"] * 1.05,
+                            x=_grp["date_str"], y=_grp["low"] * 0.92,
                             mode="markers",
-                            marker=dict(symbol="triangle-down", size=10, color="#0000ff"),
-                            name="상투신호",
+                            marker=dict(symbol="x", size=12, color="#7a3fa8", line=dict(width=2)),
+                            name=_label,
                         ),
                         row=1, col=1,
                     )
@@ -1317,6 +1458,15 @@ with tab_chart:
                     use_container_width=True,
                     config={"scrollZoom": allow_zoom, "displayModeBar": allow_zoom},
                 )
+                st.caption(
+                    "초록 음영은 매수 구간(무릎~허벅지), 빨간 음영은 분할·전량 매도 구간(어깨~상투)입니다. "
+                    "▲ 매수 검토 마커는 무릎선 통과 후 종가가 무릎선 위에 "
+                    f"{_confirm}봉 연속 머문 지점(확인 기간은 앱 가정)이며, "
+                    "▼ 마커는 어깨선·상투선을 종가가 처음 넘어선 지점, "
+                    "✕ 마커는 어깨 도달 후 허벅지선·상투 도달 후 허리선을 종가가 이탈한 지점(남은 물량 매도 기준)입니다. "
+                    "댕기왕자 투자 메뉴얼(blog.naver.com/deekelly/224280566920) 기준 표시로, "
+                    "과거 위치 표시일 뿐 수익을 보장하지 않습니다."
+                )
 
                 st.markdown('<div id="price-table"></div>', unsafe_allow_html=True)
                 st.subheader("단계별 가격표 (최신 기준)")
@@ -1325,16 +1475,30 @@ with tab_chart:
                     val = last[b_name]
                     if pd.notna(val):
                         diff_pct = (val - cur_p) / cur_p * 100.0
+                        _act = classify_action(val, last)[1]
                         table_rows.append({
                             "구간": b_name,
                             "가격": fmt_price(val, idx_flag),
                             "현재가 대비": f"{diff_pct:+.1f}%",
+                            "이 가격대 행동 (메뉴얼)": _act,
                         })
                 st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+                _sig = float(np.clip(SIG_C0 + SIG_C1 * (last["변동성"] - 0.5), SIG_MIN, SIG_MAX))
+                _mult = {
+                    b_name: float(last[b_name] / last["기준선"])
+                    for b_name in ("허리(검정)", "어깨(초록)", "상투(빨강)")
+                    if pd.notna(last[b_name]) and pd.notna(last["기준선"]) and last["기준선"]
+                }
+                _mult_txt = (
+                    " · ".join(f"{k.split('(')[0]} {v:.2f}배" for k, v in _mult.items())
+                    if _mult else "-"
+                )
                 st.caption(
-                    f"연변동성 {last['변동성']:.0%} · 기준선 {fmt_price(last['기준선'], idx_flag)} · "
-                    f"단계 폭 s={float((SIG_C0 + SIG_C1 * (last['변동성'] - 0.5))):.2f} "
-                    f"(허리·어깨·상투는 기준선의 약 2.07·2.74·4.16배)"
+                    f"기준일 {last['date_str']} · 연변동성 {last['변동성']:.0%} · "
+                    f"기준선(무릎) {fmt_price(last['기준선'], idx_flag)} · 단계 폭 s={_sig:.2f} "
+                    f"(기준선 대비 {_mult_txt}). "
+                    "기준선은 고가 120·650봉 이동평균 혼합값 × 1.05이며, 실적 기반 적정주가가 아닙니다. "
+                    "‘현재가 대비’는 단계선까지의 거리일 뿐 목표 수익률이 아닙니다."
                 )
 
                 # ── 연간 실적 및 밸류에이션 ─────────────────────────────
@@ -1634,7 +1798,9 @@ with tab_scan:
     st.subheader("🔍 현재가 ≤ 무릎(파랑) 종목 스캐너 (일봉 기준)")
     st.caption(
         "시가총액 상위 종목 중 현재 주가가 무릎(파랑) 선 아래에 있는 종목을 찾고, 최근 1년 고점 위치와 고점 대비 하락률, "
-        "그 종목의 연간 실적(영업이익·PER·ROE)까지 함께 표시합니다. PER은 현재가 ÷ 최근 연간 EPS입니다."
+        "그 종목의 연간 실적(영업이익·PER·ROE)까지 함께 표시합니다. PER은 현재가 ÷ 최근 연간 EPS입니다. "
+        "메뉴얼 기준 무릎 아래는 매수 구간이 아니라 관찰 구간입니다. 바닥·발목에서는 투자하지 않고, "
+        "무릎 통과와 지지 확인 후 허벅지 전까지를 매수 구간으로 봅니다."
     )
 
     col_m, col_n, col_f, col_btn = st.columns([1.6, 1.6, 2.0, 1.3])
