@@ -21,7 +21,7 @@ st.set_page_config(
 st.title("📊 주가위치분석시스템 차트 (KRX)")
 st.caption(
     "종목·지수 검색 차트(신호 마커 포함)와 '무릎(파랑) 아래' 저위치 종목 스캐너, "
-    "댕기왕자 블로그가 '무릎 아래'라고 한 종목 정리를 제공합니다. "
+    "매수 구간(무릎~허벅지) 종목 스캐너, 댕기왕자 블로그가 '무릎 아래'라고 한 종목 정리를 제공합니다. "
     "기준선(무릎)은 고가 120일·650일 이동평균을 혼합(0.3/0.7)한 값에 1.05를 곱한 값이며, "
     "각 단계는 기준선 × exp(z × s)로 계산합니다(z: 바닥 -1.62 ~ 상투 2.85, "
     "s는 연변동성에 따라 0.25~0.75로 조정). 단계 계수는 댕기왕자 블로그 차트 대조로 역산한 값입니다."
@@ -840,6 +840,241 @@ def enrich_scan_with_finance(rows: list):
     return rows
 
 
+# ── 매수 구간 종목 스캐너 (댕기왕자 투자 메뉴얼 '정석' 필터) ─────────────────
+# 메뉴얼: 바닥·발목에서는 투자하지 않고, 무릎을 통과해 지지를 확인한 뒤
+# 허벅지 전까지가 매수 허용 구간이다. 상투·어깨를 찍고 내려온 '가짜 무릎'은
+# 에너지 소멸로 보고 매수하지 않는다. 그 기준을 기계적 1차 필터로 옮긴다.
+BUY_CONFIRM_BARS = 5      # 무릎 통과 후 지지 확인 봉 수(일봉, 차트의 매수 검토 마커와 같은 가정)
+BUY_LOOKBACK_BARS = 250   # '최근 1년' 일봉 봉 수(고점 위치·어깨 이력 판정 구간)
+BUY_ZONE_RULE = (
+    "① 현재가가 무릎(파랑) 이상·허벅지(주황) 미만(매수 허용 구간) "
+    f"② 최근 일봉 {BUY_CONFIRM_BARS}봉 연속 종가가 무릎선 이상 유지(지지 확인) "
+    f"③ 최근 1년({BUY_LOOKBACK_BARS}봉) 종가가 어깨(초록) 이상을 찍은 적 없음(가짜 무릎 제외) "
+    "④ 최근 연간 영업이익 > 0(흑자)"
+)
+BUY_ZONE_COLUMNS = [
+    "종목명", "코드", "시장", "현재가", "무릎 대비(%)", "허벅지까지 여력(%)",
+    "1년 고점 위치", "고점 대비(%)", "5봉 지지", "어깨 이력",
+    "영업이익(억)", "PER", "ROE(%)", "실적연도",
+]
+BUY_SORT_OPTIONS = {
+    "무릎 대비(%) 오름차순 (무릎에 막 올라탄 순)": ("무릎 대비(%)", True),
+    "허벅지까지 여력(%) 큰 순": ("허벅지까지 여력(%)", False),
+    "영업이익(억) 큰 순": ("영업이익(억)", False),
+    "1년 고점 대비(%) 낮은 순": ("고점 대비(%)", True),
+}
+
+
+def shoulder_history(view: pd.DataFrame, lookback: int = BUY_LOOKBACK_BARS) -> bool:
+    """최근 lookback봉 안에서 종가가 어깨(초록) 이상을 찍은 적이 있는지.
+
+    is_faded_knee는 '어깨 이상 이력이 있고 현재가가 무릎 아래'일 때만 True이므로,
+    매수 구간(무릎~허벅지) 종목에서 가짜 무릎(에너지 소멸) 위험을 거르는 데는
+    이 함수를 따로 쓴다.
+    """
+    if view is None or len(view) == 0 or "어깨(초록)" not in view.columns:
+        return False
+    w = view.tail(lookback).dropna(subset=["close", "어깨(초록)"])
+    if w.empty:
+        return False
+    return bool((w["close"] >= w["어깨(초록)"]).any())
+
+
+def knee_support_count(view: pd.DataFrame, confirm_bars: int = BUY_CONFIRM_BARS) -> int:
+    """최근 confirm_bars봉 중 종가가 무릎(파랑)선 이상으로 마감한 봉 수."""
+    if view is None or len(view) == 0:
+        return 0
+    w = view.tail(confirm_bars)
+    return int((w["close"] >= w["무릎(파랑)"]).fillna(False).sum())
+
+
+def _peak_zone_one_year(view: pd.DataFrame, lookback: int = BUY_LOOKBACK_BARS):
+    """최근 lookback봉 고가 최고점이 닿은 단계 문구와 그 고가."""
+    recent = view.tail(lookback)
+    if recent.empty:
+        return "-", np.nan
+    peak_row = recent.loc[recent["high"].idxmax()]
+    peak_p = float(peak_row["high"])
+    zone = "무릎 아래"
+    for b_name in ["무릎(파랑)", "허벅지(주황)", "허리(검정)", "어깨(초록)", "상투(빨강)"]:
+        b_val = float(peak_row[b_name])
+        if not np.isnan(b_val) and peak_p >= b_val:
+            zone = f"{b_name.split('(')[0]} 이상"
+    return zone, peak_p
+
+
+def buy_zone_metrics(view: pd.DataFrame, confirm_bars: int = BUY_CONFIRM_BARS,
+                     lookback: int = BUY_LOOKBACK_BARS) -> dict:
+    """현재가가 메뉴얼 정석 매수 구간의 가격 조건 3가지에 맞는지 판정한다(순수 함수).
+
+    view: compute_indicators()로 단계선이 붙은 일봉 DataFrame(최신 봉이 마지막).
+          고점 위치·어깨 이력은 뒤의 lookback봉(기본 1년=250봉)만 본다.
+    반환 dict: 가격조건_통과(①구간 ②5봉 지지 ③어깨 이력 없음)와 조건별 불리언,
+              거리 지표, 제외사유 목록. 흑자(④)는 evaluate_buy_zone에서 판단한다.
+    """
+    out = {
+        "가격조건_통과": False,
+        "in_zone": False,
+        "support_ok": False,
+        "shoulder_history": False,
+        "현재가": np.nan,
+        "무릎": np.nan,
+        "허벅지": np.nan,
+        "무릎 대비(%)": np.nan,
+        "허벅지까지 여력(%)": np.nan,
+        "5봉_지지_봉수": 0,
+        "1년 고점 위치": "-",
+        "1년 고점 대비(%)": np.nan,
+        "제외사유": [],
+    }
+    if view is None or len(view) == 0:
+        out["제외사유"] = ["시세 데이터 없음"]
+        return out
+    need = ["close", "무릎(파랑)", "허벅지(주황)", "어깨(초록)"]
+    if any(c not in view.columns for c in need):
+        out["제외사유"] = ["단계선 미계산"]
+        return out
+    last = view.iloc[-1]
+    try:
+        cur = float(last["close"])
+        knee = float(last["무릎(파랑)"])
+        thigh = float(last["허벅지(주황)"])
+    except (TypeError, ValueError):
+        out["제외사유"] = ["현재가·단계선 계산 불가"]
+        return out
+    if not all(np.isfinite(v) for v in (cur, knee, thigh)) or cur <= 0 or knee <= 0 or thigh <= 0:
+        out["제외사유"] = ["현재가·단계선 계산 불가"]
+        return out
+
+    out["현재가"] = cur
+    out["무릎"] = knee
+    out["허벅지"] = thigh
+    out["무릎 대비(%)"] = round((cur / knee - 1.0) * 100.0, 1)
+    out["허벅지까지 여력(%)"] = round((thigh / cur - 1.0) * 100.0, 1)
+
+    reasons = []
+    # ① 무릎 ≤ 현재가 < 허벅지 (메뉴얼 매수 허용 구간)
+    out["in_zone"] = bool(knee <= cur < thigh)
+    if not out["in_zone"]:
+        if cur < knee:
+            reasons.append("무릎 미만(매수 구간 아님)")
+        else:
+            reasons.append("허벅지 이상(신규 매수 구간 지남)")
+
+    # ② 최근 confirm_bars봉 연속 종가가 무릎선 이상
+    cnt = knee_support_count(view, confirm_bars)
+    out["5봉_지지_봉수"] = cnt
+    out["support_ok"] = bool(len(view) >= confirm_bars and cnt == confirm_bars)
+    if not out["support_ok"]:
+        reasons.append(f"최근 {confirm_bars}봉 지지 미충족({cnt}/{confirm_bars}봉)")
+
+    # ③ 최근 1년 안에 어깨 이상을 찍은 이력이 있으면 가짜 무릎 위험
+    out["shoulder_history"] = shoulder_history(view, lookback)
+    if out["shoulder_history"]:
+        reasons.append("최근 1년 어깨 이상 이력(가짜 무릎 위험)")
+
+    zone, peak_p = _peak_zone_one_year(view, lookback)
+    out["1년 고점 위치"] = zone
+    if np.isfinite(peak_p) and peak_p > 0:
+        out["1년 고점 대비(%)"] = round((cur / peak_p - 1.0) * 100.0, 1)
+
+    out["제외사유"] = reasons
+    out["가격조건_통과"] = bool(out["in_zone"] and out["support_ok"] and not out["shoulder_history"])
+    return out
+
+
+def evaluate_buy_zone(view: pd.DataFrame, op=None, confirm_bars: int = BUY_CONFIRM_BARS,
+                      lookback: int = BUY_LOOKBACK_BARS) -> dict:
+    """메뉴얼 정석 매수 구간 종목 판정 (가격 조건 + 흑자 조건, 순수 함수).
+
+    op: 최근 연간 영업이익(억원). None·NaN·0 이하는 적자이거나 확인 불가로 본다.
+    반환: buy_zone_metrics() 결과에 흑자 판정과 최종 '통과' 여부를 더한 dict.
+    """
+    out = buy_zone_metrics(view, confirm_bars, lookback)
+    try:
+        op_val = float(op) if op is not None else np.nan
+    except (TypeError, ValueError):
+        op_val = np.nan
+    out["영업이익(억)"] = None if not np.isfinite(op_val) else int(round(op_val))
+    out["profitable"] = bool(np.isfinite(op_val) and op_val > 0)
+    if not out["profitable"]:
+        out["제외사유"].append("흑자 아님 또는 영업이익 확인 불가")
+    out["통과"] = bool(out["가격조건_통과"] and out["profitable"])
+    return out
+
+
+def analyze_buy_zone_stock(item, confirm_bars: int = BUY_CONFIRM_BARS,
+                           lookback: int = BUY_LOOKBACK_BARS):
+    """한 종목의 매수 구간 후보 지표를 계산한다(현재가가 무릎~허벅지 구간일 때만 반환).
+
+    5봉 지지·어깨 이력은 컬럼으로 함께 남겨 화면 필터에서 켜고 끌 수 있게 한다.
+    흑자 여부는 여기서 보지 않고 enrich_scan_with_finance() 뒤에 건다.
+    """
+    code, name, m_name = item
+    try:
+        df = fetch_ohlcv(code, "day", years=4)
+        if df.empty or len(df) < 320:
+            return None
+        df = compute_indicators(df, "day", light=True)
+        view = df.tail(lookback).reset_index(drop=True)
+        m = buy_zone_metrics(view, confirm_bars, lookback)
+        if not (np.isfinite(m["현재가"]) and m["in_zone"]):
+            return None
+        return {
+            "종목명": name,
+            "코드": code,
+            "시장": m_name,
+            "현재가": int(round(m["현재가"])),
+            "무릎(파랑)": int(round(m["무릎"])),
+            "무릎 대비(%)": m["무릎 대비(%)"],
+            "허벅지까지 여력(%)": m["허벅지까지 여력(%)"],
+            "1년 고점 위치": m["1년 고점 위치"],
+            "고점 대비(%)": m["1년 고점 대비(%)"],
+            "5봉 지지": f"{'충족' if m['support_ok'] else '미충족'} ({m['5봉_지지_봉수']}/{confirm_bars}봉)",
+            "어깨 이력": "있음" if m["shoulder_history"] else "없음",
+            "_support_ok": bool(m["support_ok"]),
+            "_shoulder_history": bool(m["shoulder_history"]),
+        }
+    except Exception:
+        return None
+
+
+def scan_buy_zone_candidates(stocks: list, max_workers: int = 10) -> list:
+    """후보 종목을 병렬 계산해 현재가가 매수 구간(무릎~허벅지)에 있는 종목만 모은다."""
+    rows = []
+    if not stocks:
+        return rows
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = [ex.submit(analyze_buy_zone_stock, s) for s in stocks]
+        for f in as_completed(futures):
+            try:
+                r = f.result()
+            except Exception:
+                continue
+            if r is not None:
+                rows.append(r)
+    return rows
+
+
+def filter_buy_zone_rows(df: pd.DataFrame, require_support: bool = True,
+                         exclude_shoulder: bool = True, require_profit: bool = True,
+                         sort_col: str = "무릎 대비(%)", ascending: bool = True) -> pd.DataFrame:
+    """매수 구간 후보 표에 화면 필터(5봉 지지·가짜 무릎 제외·흑자)와 정렬을 적용한다(순수 함수)."""
+    if df is None or len(df) == 0:
+        return pd.DataFrame() if df is None else df
+    out = df.copy()
+    if require_support and "_support_ok" in out.columns:
+        out = out[out["_support_ok"].fillna(False).astype(bool)]
+    if exclude_shoulder and "_shoulder_history" in out.columns:
+        out = out[~out["_shoulder_history"].fillna(False).astype(bool)]
+    if require_profit and "영업이익(억)" in out.columns:
+        op_num = pd.to_numeric(out["영업이익(억)"], errors="coerce")
+        out = out[op_num.notna() & (op_num > 0)]
+    if sort_col in out.columns and len(out) > 0:
+        out = out.sort_values(sort_col, ascending=ascending, na_position="last")
+    return out.reset_index(drop=True)
+
+
 def analyze_single_stock(item):
     code, name, m_name = item
     try:
@@ -1183,8 +1418,13 @@ def deekelly_current_position(code: str, name: str, market: str):
     return stock_position(code, name, market)
 
 
-tab_chart, tab_scan, tab_deekelly = st.tabs(
-    ["📈 종목·지수 차트", "🔍 무릎 아래 종목 스캐너", "📝 댕기왕자 무릎 아래 종목"]
+tab_chart, tab_buy, tab_scan, tab_deekelly = st.tabs(
+    [
+        "📈 종목·지수 차트",
+        "✅ 매수 구간 종목 스캐너",
+        "🔍 무릎 아래 종목 스캐너",
+        "📝 댕기왕자 무릎 아래 종목",
+    ]
 )
 
 with tab_chart:
@@ -1793,6 +2033,115 @@ with tab_chart:
                         )
                 elif not idx_flag:
                     st.info("이 종목의 연간 실적 데이터를 네이버 증권에서 가져오지 못했습니다.")
+
+with tab_buy:
+    st.subheader("✅ 매수 구간 종목 스캐너 (메뉴얼 정석 필터 · 일봉 기준)")
+    st.caption(
+        "댕기왕자 투자 메뉴얼의 매수 기준을 기계적 1차 필터로 옮긴 목록입니다. "
+        f"{BUY_ZONE_RULE}. "
+        f"무릎 지지 확인은 일봉 {BUY_CONFIRM_BARS}봉·최근 1년은 {BUY_LOOKBACK_BARS}봉 기준(앱 가정)이고, "
+        "지지 확인 봉 수는 차트의 '매수 검토' ▲ 마커와 같은 기준입니다. "
+        "스캔 대상은 시가총액 상위 일반 주식(ETF·ETN·스팩·우선주 제외)입니다."
+    )
+
+    b_mkt, b_rng, b_go = st.columns([1.8, 1.8, 1.3])
+    with b_mkt:
+        buy_market_opt = st.selectbox(
+            "대상 시장", ["ALL (코스피+코스닥)", "KOSPI", "KOSDAQ"], key="buy_market"
+        )
+    with b_rng:
+        buy_pages_opt = st.selectbox(
+            "스캔 범위", [1, 2, 3], index=1,
+            format_func=lambda p: f"시장별 상위 {p * 50}종목", key="buy_pages",
+        )
+    with b_go:
+        st.write("")
+        st.write("")
+        run_buy = st.button(
+            "매수 구간 스캔 시작", type="primary", use_container_width=True, key="buy_run"
+        )
+
+    bf1, bf2, bf3 = st.columns(3)
+    with bf1:
+        buy_require_support = st.checkbox(
+            f"{BUY_CONFIRM_BARS}봉 지지 확인 (최근 {BUY_CONFIRM_BARS}봉 연속 종가 ≥ 무릎)",
+            value=True, key="buy_req_support",
+            help="최근 일봉 5봉이 모두 무릎선 위에서 마감했는지 봅니다.",
+        )
+    with bf2:
+        buy_exclude_shoulder = st.checkbox(
+            "가짜 무릎 제외 (최근 1년 어깨 이상 이력 없음)",
+            value=True, key="buy_excl_shoulder",
+            help="최근 1년 안에 종가가 어깨(초록)선 이상을 찍은 적이 있으면 에너지 소멸로 보고 뺍니다.",
+        )
+    with bf3:
+        buy_require_profit = st.checkbox(
+            "흑자 기업만 (최근 연간 영업이익 > 0)",
+            value=True, key="buy_req_profit",
+            help="최근 확정 연도 영업이익이 흑자인 기업만 남깁니다. 재무 조회 실패 종목은 제외됩니다.",
+        )
+
+    buy_market_key = buy_market_opt.split()[0]
+
+    if run_buy:
+        with st.spinner("일반 주식 목록과 일봉 데이터를 불러와 매수 구간을 계산하는 중..."):
+            buy_stock_list = fetch_top_common_stocks(buy_market_key, buy_pages_opt)
+            buy_found = scan_buy_zone_candidates(buy_stock_list)
+        if buy_found:
+            with st.spinner(f"매수 구간 진입 {len(buy_found)}개 종목의 연간 실적을 병렬 조회하는 중..."):
+                buy_found = enrich_scan_with_finance(buy_found)
+            st.session_state["buy_scan_results"] = pd.DataFrame(buy_found)
+        else:
+            st.session_state["buy_scan_results"] = pd.DataFrame()
+        st.session_state["buy_scan_total"] = len(buy_stock_list)
+
+    if "buy_scan_results" in st.session_state:
+        buy_all_df = st.session_state["buy_scan_results"]
+        buy_total_cnt = st.session_state.get("buy_scan_total", 0)
+        if buy_all_df.empty:
+            st.info(f"스캔한 {buy_total_cnt}개 종목 중 현재가가 무릎~허벅지 구간에 있는 종목이 없습니다.")
+        else:
+            buy_sort_opt = st.selectbox("정렬", list(BUY_SORT_OPTIONS.keys()), key="buy_sort")
+            _sort_col, _sort_asc = BUY_SORT_OPTIONS[buy_sort_opt]
+            buy_shown = filter_buy_zone_rows(
+                buy_all_df,
+                require_support=buy_require_support,
+                exclude_shoulder=buy_exclude_shoulder,
+                require_profit=buy_require_profit,
+                sort_col=_sort_col,
+                ascending=_sort_asc,
+            )
+            if buy_shown.empty:
+                st.info(
+                    f"스캔한 {buy_total_cnt}개 종목 중 무릎~허벅지 구간 진입이 {len(buy_all_df)}개 있었지만, "
+                    "선택한 필터 조건을 모두 만족하는 종목이 없습니다. 위 필터를 풀어 보세요."
+                )
+            else:
+                st.success(
+                    f"스캔한 {buy_total_cnt}개 종목 중 매수 구간 조건에 맞는 **{len(buy_shown)}개** 종목입니다 "
+                    f"(무릎~허벅지 구간 진입 {len(buy_all_df)}개)."
+                )
+                _show_cols = [c for c in BUY_ZONE_COLUMNS if c in buy_shown.columns]
+                st.dataframe(buy_shown[_show_cols], use_container_width=True, hide_index=True)
+                st.caption(
+                    "무릎 대비(%) = 현재가 ÷ 무릎 − 1, 허벅지까지 여력(%) = 허벅지 ÷ 현재가 − 1입니다. "
+                    "5봉 지지·어깨 이력은 위 필터 체크를 풀면 조건 미달 종목도 함께 볼 수 있습니다. "
+                    "'어깨 이력'은 최근 1년 종가가 어깨(초록)선 이상을 찍었는지, '1년 고점 위치'는 같은 기간 고가 최고점이 닿은 단계입니다. "
+                    "재무 조회에 실패한 종목은 흑자로 확인되지 않아 기본 목록에서 빠집니다."
+                )
+                buy_pick = st.selectbox(
+                    "바로 차트로 볼 종목 선택", buy_shown["종목명"].tolist(), key="buy_pick"
+                )
+                st.button(
+                    "선택 종목 차트 열기", on_click=set_selected_stock, args=(buy_pick,),
+                    key="buy_open_chart", type="primary", use_container_width=True,
+                )
+
+    st.markdown("---")
+    st.caption(
+        "※ 투자 권유가 아니라 댕기왕자 투자 메뉴얼 기준 기계적 1차 필터 결과입니다. "
+        "실제 매수 전 종목 차트의 재무 안정성·증분 영업이익률·체크리스트 1~13을 직접 확인하세요."
+    )
 
 with tab_scan:
     st.subheader("🔍 현재가 ≤ 무릎(파랑) 종목 스캐너 (일봉 기준)")

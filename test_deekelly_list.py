@@ -3,7 +3,7 @@
 1) data/deekelly_below_knee.json 검증: 기간(2026-09-03~2026-12-03)·필수 필드·
    종목코드 6자리·블로그 URL 형식·위치 구분 값·중복 종목·history 형식
 2) app.py의 순수 함수(filter_deekelly_items / deekelly_rows) 단위 테스트
-3) Streamlit AppTest: 세 번째 탭 생성, 메인 표 15종목·참고 표 8종목,
+3) Streamlit AppTest: 마지막 탭 생성, 메인 표 15종목·참고 표 8종목,
    위치 구분 필터('무릎 아래' → 10종목), 검색, 현재가·무릎 대비 캡션
 
 실행: python3 test_deekelly_list.py
@@ -104,9 +104,9 @@ check("history는 요약에 병기", "이전 글" in rows_fn([r for r in items i
 at = AppTest.from_file("app.py", default_timeout=300).run()
 check("앱 실행 예외 없음", not at.exception, [e.message for e in at.exception])
 labels = [t.label for t in at.tabs]
-check("탭 3개", len(labels) == 3, str(labels))
+check("탭 4개(매수 구간 스캐너 탭 추가)", len(labels) == 4, str(labels))
 check(
-    "세 번째 탭 이름",
+    "마지막 탭 이름",
     labels[-1] == "📝 댕기왕자 무릎 아래 종목",
     labels[-1] if labels else "none",
 )
