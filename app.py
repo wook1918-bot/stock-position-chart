@@ -1329,9 +1329,21 @@ if "selected_query" not in st.session_state:
         st.session_state["selected_query"] = DEFAULT_STOCK
 
 
+# 상단 화면 전환용 탭 이름.
+# st.tabs는 버튼 콜백에서 활성 탭을 바꿀 수 없어 '선택 종목 차트 열기'를 눌러도
+# 차트 탭으로 넘어가지 않았다. 라디오를 탭 바처럼 두고 선택한 화면만 그린다.
+TAB_CHART = "📈 종목·지수 차트"
+TAB_BUY = "✅ 매수 구간 종목 스캐너"
+TAB_SCAN = "🔍 무릎 아래 종목 스캐너"
+TAB_DEEKELLY = "📝 댕기왕자 무릎 아래 종목"
+TAB_LABELS = [TAB_CHART, TAB_BUY, TAB_SCAN, TAB_DEEKELLY]
+
+
 def set_selected_stock(stock_name: str):
     st.session_state["selected_query"] = stock_name
     st.session_state.pop("auto_pick", None)
+    # 어느 목록 탭에서 눌러도 차트 화면으로 바로 이동
+    st.session_state["active_tab"] = TAB_CHART
 
 
 with st.sidebar:
@@ -1418,16 +1430,15 @@ def deekelly_current_position(code: str, name: str, market: str):
     return stock_position(code, name, market)
 
 
-tab_chart, tab_buy, tab_scan, tab_deekelly = st.tabs(
-    [
-        "📈 종목·지수 차트",
-        "✅ 매수 구간 종목 스캐너",
-        "🔍 무릎 아래 종목 스캐너",
-        "📝 댕기왕자 무릎 아래 종목",
-    ]
+active_tab = st.radio(
+    "화면 선택",
+    TAB_LABELS,
+    horizontal=True,
+    key="active_tab",
+    label_visibility="collapsed",
 )
 
-with tab_chart:
+if active_tab == TAB_CHART:
     period_label = st.radio(
         "조회 기간",
         PERIOD_LABELS,
@@ -2034,7 +2045,7 @@ with tab_chart:
                 elif not idx_flag:
                     st.info("이 종목의 연간 실적 데이터를 네이버 증권에서 가져오지 못했습니다.")
 
-with tab_buy:
+elif active_tab == TAB_BUY:
     st.subheader("✅ 매수 구간 종목 스캐너 (메뉴얼 정석 필터 · 일봉 기준)")
     st.caption(
         "댕기왕자 투자 메뉴얼의 매수 기준을 기계적 1차 필터로 옮긴 목록입니다. "
@@ -2143,7 +2154,7 @@ with tab_buy:
         "실제 매수 전 종목 차트의 재무 안정성·증분 영업이익률·체크리스트 1~13을 직접 확인하세요."
     )
 
-with tab_scan:
+elif active_tab == TAB_SCAN:
     st.subheader("🔍 현재가 ≤ 무릎(파랑) 종목 스캐너 (일봉 기준)")
     st.caption(
         "시가총액 상위 종목 중 현재 주가가 무릎(파랑) 선 아래에 있는 종목을 찾고, 최근 1년 고점 위치와 고점 대비 하락률, "
@@ -2223,7 +2234,7 @@ with tab_scan:
             pick = st.selectbox("바로 차트로 볼 종목 선택", res_df["종목명"].tolist())
             st.button("선택 종목 차트 열기", on_click=set_selected_stock, args=(pick,))
 
-with tab_deekelly:
+elif active_tab == TAB_DEEKELLY:
     st.subheader("📝 댕기왕자 블로그가 '무릎 아래'라고 한 종목 (최근 3개월)")
     _deek = load_deekelly_data()
     _items = _deek.get("items", [])

@@ -103,13 +103,18 @@ check("history는 요약에 병기", "이전 글" in rows_fn([r for r in items i
 # ── 3. Streamlit AppTest ────────────────────────────────────────────────
 at = AppTest.from_file("app.py", default_timeout=300).run()
 check("앱 실행 예외 없음", not at.exception, [e.message for e in at.exception])
-labels = [t.label for t in at.tabs]
+# 상단 탭 바는 st.radio(key="active_tab")이고 선택한 화면만 그린다
+tab_radio = [r for r in at.radio if r.key == "active_tab"]
+labels = list(tab_radio[0].options) if tab_radio else []
 check("탭 4개(매수 구간 스캐너 탭 추가)", len(labels) == 4, str(labels))
 check(
     "마지막 탭 이름",
-    labels[-1] == "📝 댕기왕자 무릎 아래 종목",
+    labels and labels[-1] == "📝 댕기왕자 무릎 아래 종목",
     labels[-1] if labels else "none",
 )
+if tab_radio:
+    tab_radio[0].set_value("📝 댕기왕자 무릎 아래 종목").run()
+check("댕기왕자 탭 전환 예외 없음", not at.exception, [e.message for e in at.exception])
 
 main_tables = [d.value for d in at.dataframe if "블로그 위치" in list(d.value.columns) and "위치 구분" in list(d.value.columns)]
 check("블로그 종목 표 1개", len(main_tables) == 1, str(len(main_tables)))

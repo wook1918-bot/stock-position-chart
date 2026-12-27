@@ -221,12 +221,20 @@ check("analyze: 시세 조회 실패 종목은 None(예외 없음)", analyze_buy
 # ── 8. Streamlit AppTest ───────────────────────────────────────────────
 at = AppTest.from_file("app.py", default_timeout=300).run()
 check("앱 실행 예외 없음", not at.exception, [e.message for e in at.exception])
-labels = [t.label for t in at.tabs]
+# 상단 탭 바는 st.radio(key="active_tab")이고 선택한 화면만 그린다
+tab_radios = [r for r in at.radio if r.key == "active_tab"]
+labels = list(tab_radios[0].options) if tab_radios else []
 check("탭 4개", len(labels) == 4, str(labels))
 check("두 번째 탭 = ✅ 매수 구간 종목 스캐너", len(labels) > 1 and labels[1] == "✅ 매수 구간 종목 스캐너", str(labels))
 check("기존 탭 이름 유지(차트·무릎 아래 스캐너·블로그)",
-      labels[0] == "📈 종목·지수 차트" and "🔍 무릎 아래 종목 스캐너" in labels and "📝 댕기왕자 무릎 아래 종목" in labels,
+      len(labels) == 4 and labels[0] == "📈 종목·지수 차트" and "🔍 무릎 아래 종목 스캐너" in labels and "📝 댕기왕자 무릎 아래 종목" in labels,
       str(labels))
+check("기본 활성 탭 = 차트", len(tab_radios) == 1 and tab_radios[0].value == "📈 종목·지수 차트",
+      str(tab_radios[0].value) if tab_radios else "none")
+if tab_radios:
+    tab_radios[0].set_value("✅ 매수 구간 종목 스캐너").run()
+check("매수 구간 탭 전환 예외 없음", not at.exception, [e.message for e in at.exception])
+check("매수 구간 탭 활성화", at.session_state["active_tab"] == "✅ 매수 구간 종목 스캐너", str(at.session_state["active_tab"]))
 
 caps = " ".join(c.value for c in at.caption)
 check("면책·기준 안내 문구", "투자 권유가 아니라 댕기왕자 투자 메뉴얼 기준 기계적 1차 필터 결과입니다" in caps
@@ -271,6 +279,7 @@ demo_df = pd.DataFrame([
 at2 = AppTest.from_file("app.py", default_timeout=300)
 at2.session_state["buy_scan_results"] = demo_df
 at2.session_state["buy_scan_total"] = 100
+at2.session_state["active_tab"] = "✅ 매수 구간 종목 스캐너"
 at2.run()
 check("결과 주입 실행 예외 없음", not at2.exception, [e.message for e in at2.exception])
 
@@ -307,12 +316,17 @@ tbl3 = [d.value for d in at2.dataframe if "무릎 대비(%)" in list(d.value.col
 check("정렬 변경: 영업이익 큰 순 첫 행 테스트A", len(tbl3) == 1 and tbl3[0].iloc[0]["종목명"] == "테스트A",
       tbl3[0]["종목명"].tolist() if tbl3 else "none")
 
-# 차트 열기 버튼: 세션의 검색 종목이 바뀌어 차트 탭으로 이어진다
+# 차트 열기 버튼: 세션의 검색 종목이 바뀌고 활성 탭도 차트 탭으로 이동한다
 at2.button(key="buy_open_chart").click()
 at2.run()
 check("차트 열기 클릭 후 예외 없음", not at2.exception, [e.message for e in at2.exception])
 check("차트 열기: selected_query가 선택 종목으로 바뀜", at2.session_state["selected_query"] == "테스트A",
       str(at2.session_state["selected_query"]))
+check("차트 열기: active_tab이 차트 탭으로 이동", at2.session_state["active_tab"] == "📈 종목·지수 차트"
+      and next((r.value for r in at2.radio if r.key == "active_tab"), None) == "📈 종목·지수 차트",
+      str(at2.session_state["active_tab"]))
+check("차트 열기: 차트 화면(조회 기간 라디오) 표시", any(r.label == "조회 기간" for r in at2.radio),
+      [r.label for r in at2.radio])
 
 print()
 print("실패:", FAILS if FAILS else "없음")
