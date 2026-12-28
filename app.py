@@ -18,14 +18,57 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("📊 주가위치분석시스템 차트 (KRX)")
-st.caption(
-    "종목·지수 검색 차트(신호 마커 포함)와 '무릎(파랑) 아래' 저위치 종목 스캐너, "
-    "매수 구간(무릎~허벅지) 종목 스캐너, 댕기왕자 블로그가 '무릎 아래'라고 한 종목 정리를 제공합니다. "
-    "기준선(무릎)은 고가 120일·650일 이동평균을 혼합(0.3/0.7)한 값에 1.05를 곱한 값이며, "
-    "각 단계는 기준선 × exp(z × s)로 계산합니다(z: 바닥 -1.62 ~ 상투 2.85, "
-    "s는 연변동성에 따라 0.25~0.75로 조정). 단계 계수는 댕기왕자 블로그 차트 대조로 역산한 값입니다."
-)
+# ── 차트 가로 전체보기 모드 ────────────────────────────────────────────────
+# '⛶ 가로 전체보기'를 누르면 chart_fullscreen=True가 되어 헤더·탭·사이드바·
+# 검색/필터 폼·요약 카드·표·설명 캡션을 숨기고 화면을 Plotly 차트로 채운다.
+# 전환은 세션 상태 키 하나로 관리하고, 들어가기 전 선택 종목·탭·조회 설정은
+# chart_prefs에 보관해 '↩️ 기본 화면으로'로 돌아올 때 그대로 복원한다.
+FULLSCREEN_KEY = "chart_fullscreen"
+CHART_PREFS_KEY = "chart_prefs"
+DEFAULT_CHART_PREFS = {
+    "query": "신세계",
+    "tf_label": "일봉",
+    "use_log": True,
+    "allow_zoom": False,
+    "period": "1년",
+    "active_tab": "📈 종목·지수 차트",
+}
+FULLSCREEN_MOBILE_HEIGHT = 320   # 휴대폰 가로 화면(높이 360~420px)에 맞춘 차트 높이
+FULLSCREEN_DESKTOP_HEIGHT = 740  # PC 화면에서 세로 공간을 넓게 쓰는 차트 높이
+
+
+def is_chart_fullscreen() -> bool:
+    """전용 전체보기 모드인지."""
+    return bool(st.session_state.get(FULLSCREEN_KEY, False))
+
+
+FULLSCREEN_CSS = """
+<style>
+/* 전체보기: Streamlit 상단 바·사이드바·여백을 최소화해 차트 자리를 넓힌다 */
+[data-testid="stHeader"] { display: none !important; height: 0 !important; }
+[data-testid="stToolbar"] { display: none !important; }
+[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] { display: none !important; }
+[data-testid="stMainBlockContainer"], .block-container {
+    padding: 0.3rem 0.4rem 0.15rem 0.4rem !important;
+    max-width: 100% !important;
+}
+[data-testid="stAppViewContainer"] { padding-top: 0 !important; }
+[data-testid="stPlotlyChart"] { width: 100% !important; }
+</style>
+"""
+
+fullscreen_mode = is_chart_fullscreen()
+if fullscreen_mode:
+    st.markdown(FULLSCREEN_CSS, unsafe_allow_html=True)
+else:
+    st.title("📊 주가위치분석시스템 차트 (KRX)")
+    st.caption(
+        "종목·지수 검색 차트(신호 마커 포함)와 '무릎(파랑) 아래' 저위치 종목 스캐너, "
+        "매수 구간(무릎~허벅지) 종목 스캐너, 댕기왕자 블로그가 '무릎 아래'라고 한 종목 정리를 제공합니다. "
+        "기준선(무릎)은 고가 120일·650일 이동평균을 혼합(0.3/0.7)한 값에 1.05를 곱한 값이며, "
+        "각 단계는 기준선 × exp(z × s)로 계산합니다(z: 바닥 -1.62 ~ 상투 2.85, "
+        "s는 연변동성에 따라 0.25~0.75로 조정). 단계 계수는 댕기왕자 블로그 차트 대조로 역산한 값입니다."
+    )
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
@@ -1320,13 +1363,19 @@ get_lowest_kospi_stock = get_lowest_market_stock
 
 
 if "selected_query" not in st.session_state:
-    with st.spinner("코스피·코스닥 흑자 기업 중 가장 위치가 낮은 종목을 찾는 중..."):
-        auto_pick = get_lowest_market_stock("ALL")
-    if auto_pick:
-        st.session_state["selected_query"] = auto_pick["종목명"]
-        st.session_state["auto_pick"] = auto_pick
+    if fullscreen_mode:
+        # 전체보기 중에는 사이드바 위젯이 사라져 세션 키가 비워질 수 있어 보관해 둔 종목으로 복원
+        _prefs = dict(DEFAULT_CHART_PREFS)
+        _prefs.update(st.session_state.get(CHART_PREFS_KEY) or {})
+        st.session_state["selected_query"] = _prefs.get("query") or DEFAULT_STOCK
     else:
-        st.session_state["selected_query"] = DEFAULT_STOCK
+        with st.spinner("코스피·코스닥 흑자 기업 중 가장 위치가 낮은 종목을 찾는 중..."):
+            auto_pick = get_lowest_market_stock("ALL")
+        if auto_pick:
+            st.session_state["selected_query"] = auto_pick["종목명"]
+            st.session_state["auto_pick"] = auto_pick
+        else:
+            st.session_state["selected_query"] = DEFAULT_STOCK
 
 
 # 상단 화면 전환용 탭 이름.
@@ -1339,6 +1388,42 @@ TAB_DEEKELLY = "📝 댕기왕자 무릎 아래 종목"
 TAB_LABELS = [TAB_CHART, TAB_BUY, TAB_SCAN, TAB_DEEKELLY]
 
 
+def _current_chart_prefs() -> dict:
+    """일반 화면의 선택 종목·탭·조회 설정을 전체보기에서도 유지하도록 복사한다."""
+    prefs = dict(DEFAULT_CHART_PREFS)
+    prefs.update(st.session_state.get(CHART_PREFS_KEY) or {})
+    for prefs_key, widget_key in (
+        ("query", "selected_query"),
+        ("tf_label", "tf_label"),
+        ("use_log", "use_log"),
+        ("allow_zoom", "allow_zoom"),
+        ("period", "chart_period"),
+        ("active_tab", "active_tab"),
+    ):
+        if widget_key in st.session_state:
+            prefs[prefs_key] = st.session_state[widget_key]
+    return prefs
+
+
+def enter_chart_fullscreen():
+    """'⛶ 가로 전체보기' 콜백: 현재 선택 종목·설정을 보관하고 전체보기로 전환."""
+    st.session_state[CHART_PREFS_KEY] = _current_chart_prefs()
+    st.session_state[FULLSCREEN_KEY] = True
+
+
+def exit_chart_fullscreen():
+    """'↩️ 기본 화면으로' 콜백: 전체보기를 닫고 기존 선택 종목·탭·설정을 복원."""
+    prefs = dict(DEFAULT_CHART_PREFS)
+    prefs.update(st.session_state.get(CHART_PREFS_KEY) or {})
+    st.session_state[FULLSCREEN_KEY] = False
+    st.session_state["selected_query"] = prefs.get("query") or DEFAULT_STOCK
+    st.session_state["tf_label"] = prefs.get("tf_label") or "일봉"
+    st.session_state["use_log"] = bool(prefs.get("use_log", True))
+    st.session_state["allow_zoom"] = bool(prefs.get("allow_zoom", False))
+    st.session_state["chart_period"] = prefs.get("period") or "1년"
+    st.session_state["active_tab"] = prefs.get("active_tab") or TAB_CHART
+
+
 def set_selected_stock(stock_name: str):
     st.session_state["selected_query"] = stock_name
     st.session_state.pop("auto_pick", None)
@@ -1346,23 +1431,39 @@ def set_selected_stock(stock_name: str):
     st.session_state["active_tab"] = TAB_CHART
 
 
-with st.sidebar:
-    st.header("조회 설정")
-    query = st.text_input(
-        "종목명·종목코드·지수",
-        key="selected_query",
-        placeholder="예: 삼성전자, 신세계, 004170, 코스피, 코스닥",
-    )
-    tf_label = st.radio("봉 구분", ["일봉", "주봉"], horizontal=True)
-    timeframe = "day" if tf_label == "일봉" else "week"
-    use_log = st.checkbox("로그 스케일", value=True)
-    allow_zoom = st.checkbox("차트 드래그/확대 켜기 (모바일 스크롤 시 끄기 권장)", value=False)
-    st.markdown("---")
-    st.caption(
-        "※ 본 차트와 스캐너는 공개된 블로그 차트 패턴을 역산·재현한 참고용 지표이며 투자 권유가 아닙니다. "
-        "댕기왕자 블로그 차트 34개 지점 대조 기준 평균 절대오차 약 7.4%, 중앙값 3.8%. "
-        "최근 글 차트는 블로그가 밸류에이션 목표가에 밴드를 맞춘 경우가 있어 차이가 커질 수 있습니다(3시나리오 계산기로 교차 확인)."
-    )
+if fullscreen_mode:
+    # 전체보기에서는 사이드바·검색/설정 폼을 숨기고 보관해 둔 조회 설정을 그대로 쓴다.
+    _fs_prefs = dict(DEFAULT_CHART_PREFS)
+    _fs_prefs.update(st.session_state.get(CHART_PREFS_KEY) or {})
+    tf_label = _fs_prefs.get("tf_label") or "일봉"
+    use_log = bool(_fs_prefs.get("use_log", True))
+    allow_zoom = bool(_fs_prefs.get("allow_zoom", False))
+    query = st.session_state.get("selected_query") or _fs_prefs.get("query") or DEFAULT_STOCK
+else:
+    with st.sidebar:
+        st.header("조회 설정")
+        query = st.text_input(
+            "종목명·종목코드·지수",
+            key="selected_query",
+            placeholder="예: 삼성전자, 신세계, 004170, 코스피, 코스닥",
+        )
+        tf_label = st.radio("봉 구분", ["일봉", "주봉"], horizontal=True, key="tf_label")
+        if "use_log" not in st.session_state:
+            st.session_state["use_log"] = True
+        if "allow_zoom" not in st.session_state:
+            st.session_state["allow_zoom"] = False
+        use_log = st.checkbox("로그 스케일", key="use_log")
+        allow_zoom = st.checkbox(
+            "차트 드래그/확대 켜기 (모바일 스크롤 시 끄기 권장)", key="allow_zoom"
+        )
+        st.markdown("---")
+        st.caption(
+            "※ 본 차트와 스캐너는 공개된 블로그 차트 패턴을 역산·재현한 참고용 지표이며 투자 권유가 아닙니다. "
+            "댕기왕자 블로그 차트 34개 지점 대조 기준 평균 절대오차 약 7.4%, 중앙값 3.8%. "
+            "최근 글 차트는 블로그가 밸류에이션 목표가에 밴드를 맞춘 경우가 있어 차이가 커질 수 있습니다(3시나리오 계산기로 교차 확인)."
+        )
+
+timeframe = "day" if tf_label == "일봉" else "week"
 
 # ── 댕기왕자 블로그 '무릎 아래' 종목 (최근 3개월) ─────────────────────────────
 DEEK_DATA_PATH = Path(__file__).resolve().parent / "data" / "deekelly_below_knee.json"
@@ -1430,7 +1531,330 @@ def deekelly_current_position(code: str, name: str, market: str):
     return stock_position(code, name, market)
 
 
-active_tab = st.radio(
+def _is_mobile_client() -> bool:
+    """요청 User-Agent로 휴대폰 브라우저인지 대략 판별한다."""
+    try:
+        for k, v in st.context.headers.items():
+            if str(k).lower() == "user-agent":
+                ua = str(v).lower()
+                return any(tok in ua for tok in ("android", "iphone", "ipad", "mobile"))
+    except Exception:
+        pass
+    return False
+
+
+def fullscreen_chart_height() -> int:
+    """전체보기 차트 높이(px). 휴대폰 가로 화면에 들어가게 낮추고 PC는 넓게 쓴다."""
+    return FULLSCREEN_MOBILE_HEIGHT if _is_mobile_client() else FULLSCREEN_DESKTOP_HEIGHT
+
+
+def prepare_chart_view(query_text: str, timeframe: str, period_label: str):
+    """선택 종목·지수의 봉 데이터를 불러 지표를 계산하고 표시 구간만 남긴다.
+
+    일반 차트 화면과 전체보기 화면이 같은 조회·계산 경로를 쓰도록 분리한 헬퍼.
+    반환: (데이터 dict 또는 None, 오류 종류 None|'empty'|'error'|'warning', 메시지)
+    """
+    q_now = (query_text or "").strip()
+    if not q_now:
+        return None, "empty", ""
+    code, name = search_stock(q_now)
+    if not code:
+        return None, "error", (
+            f"'{q_now}'에 해당하는 국내 상장 종목·지수를 찾지 못했습니다. (지수는 '코스피', '코스닥'으로 입력)"
+        )
+    idx_flag = is_index(code)
+    raw_df = fetch_ohlcv(code, timeframe)
+    if raw_df.empty or len(raw_df) < 60:
+        return None, "warning", f"{name}({code})의 주가 데이터가 충분하지 않습니다."
+    df = compute_indicators(raw_df, timeframe)
+    bars = PERIOD_BARS[timeframe][period_label]
+    view = df.tail(bars).reset_index(drop=True)
+    return {"code": code, "name": name, "idx_flag": idx_flag, "view": view, "bars": bars}, None, ""
+
+
+def summarize_chart_position(view: pd.DataFrame, idx_flag: bool) -> dict:
+    """최신 봉 기준 현재가·등락률·현재 추정 위치·행동 구간을 계산한다."""
+    last = view.iloc[-1]
+    prev = view.iloc[-2] if len(view) >= 2 else last
+    chg = (last["close"] - prev["close"]) / prev["close"] * 100.0
+    cur_p = last["close"]
+    # 현재 위치는 구간명(예: 바닥 ~ 발목 사이)으로 표시하고,
+    # 바로 위 단계선까지의 거리도 함께 보여준다.
+    zone = describe_price_zone(cur_p, last)
+    _above = [
+        (b_name.split("(")[0], float(last[b_name]))
+        for b_name, _, _, _, _ in BAND_Z
+        if pd.notna(last[b_name]) and cur_p < float(last[b_name])
+    ]
+    if _above:
+        _hi_name, _hi_val = _above[0]
+        zone = f"{zone} ({_hi_name} 대비 {(cur_p / _hi_val - 1.0) * 100.0:+.1f}%)"
+    _zone_name, _action, _action_desc = classify_action(cur_p, last)
+    return {
+        "last": last, "prev": prev, "chg": chg, "cur_p": cur_p,
+        "zone": zone, "zone_name": _zone_name,
+        "action": _action, "action_desc": _action_desc,
+    }
+
+
+def build_position_chart(
+    view: pd.DataFrame, idx_flag: bool, cur_p: float, timeframe: str,
+    allow_zoom: bool, use_log: bool, height: int = 680, compact: bool = False,
+):
+    """주가 위치 밴드·Slow Stochastic·거래량 3단 차트 Figure를 만든다.
+
+    일반 차트 화면과 전체보기 화면이 같은 표시 규칙을 쓰도록 공유한다.
+    compact=True는 전체보기용으로 여백만 줄인다(계산·트레이스는 동일).
+    """
+    fig = make_subplots(
+        rows=3, cols=1, shared_xaxes=True,
+        vertical_spacing=0.03,
+        row_heights=[0.62, 0.19, 0.19],
+    )
+
+    # 매수 구간(무릎~허벅지)·매도 구간(어깨~상투) 음영
+    for _lo, _hi, _label, _rgba in [
+        ("무릎(파랑)", "허벅지(주황)", "매수 구간", "rgba(0,160,60,0.10)"),
+        ("어깨(초록)", "상투(빨강)", "분할·전량 매도 구간", "rgba(220,40,40,0.10)"),
+    ]:
+        fig.add_trace(
+            go.Scatter(
+                x=view["date_str"], y=view[_hi], mode="lines",
+                line=dict(width=0), showlegend=False, hoverinfo="skip",
+            ),
+            row=1, col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=view["date_str"], y=view[_lo], mode="lines",
+                line=dict(width=0), fill="tonexty", fillcolor=_rgba,
+                name=_label, hoverinfo="skip", showlegend=not compact,
+            ),
+            row=1, col=1,
+        )
+
+    fig.add_trace(
+        go.Candlestick(
+            x=view["date_str"],
+            open=view["open"], high=view["high"],
+            low=view["low"], close=view["close"],
+            increasing_line_color="#e61919", increasing_fillcolor="#e61919",
+            decreasing_line_color="#1955e6", decreasing_fillcolor="#1955e6",
+            name="주가",
+        ),
+        row=1, col=1,
+    )
+
+    for b_name, _, col, lw, dash in BAND_Z:
+        fig.add_trace(
+            go.Scatter(
+                x=view["date_str"], y=view[b_name],
+                mode="lines", line=dict(color=col, width=lw, dash=dash),
+                name=b_name,
+            ),
+            row=1, col=1,
+        )
+
+    # 매수·매도 마커 (메뉴얼 기준)
+    # 매수: 무릎선 통과 후 지지 확인(일봉 5봉·주봉 2봉 연속 종가 유지, 앱 가정)
+    _confirm = 5 if timeframe == "day" else 2
+    knee_ok = knee_confirmed_cross(view, _confirm)
+    if knee_ok.any():
+        pts = view[knee_ok]
+        fig.add_trace(
+            go.Scatter(
+                x=pts["date_str"], y=pts["low"] * 0.95,
+                mode="markers",
+                marker=dict(symbol="triangle-up", size=11, color="#00a03c"),
+                name="매수 검토 (무릎 통과 확인)",
+            ),
+            row=1, col=1,
+        )
+
+    # 매도: 어깨선·상투선 종가 상향 통과 지점
+    for _band, _label, _color in [
+        ("어깨(초록)", "분할 매도 시작 (어깨 도달)", "#ff7f00"),
+        ("상투(빨강)", "전량 매도 구간 (상투 도달)", "#d62828"),
+    ]:
+        _above = view["close"] >= view[_band]
+        _cross = _above & ~_above.shift(1, fill_value=False)
+        if _cross.any():
+            pts = view[_cross]
+            fig.add_trace(
+                go.Scatter(
+                    x=pts["date_str"], y=pts["high"] * 1.05,
+                    mode="markers",
+                    marker=dict(symbol="triangle-down", size=11, color=_color),
+                    name=_label,
+                ),
+                row=1, col=1,
+            )
+
+    _breaks = support_break_markers(view)
+    for _label, _grp in _breaks.groupby("label") if not _breaks.empty else []:
+        fig.add_trace(
+            go.Scatter(
+                x=_grp["date_str"], y=_grp["low"] * 0.92,
+                mode="markers",
+                marker=dict(symbol="x", size=12, color="#7a3fa8", line=dict(width=2)),
+                name=_label,
+            ),
+            row=1, col=1,
+        )
+
+    fig.add_trace(
+        go.Scatter(x=view["date_str"], y=view["slow_k"], mode="lines", line=dict(color="#ff6600", width=1.2), name="Slow %K(12,5)"),
+        row=2, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=view["date_str"], y=view["slow_d"], mode="lines", line=dict(color="#7b2cbf", width=1.2), name="Slow %D(5)"),
+        row=2, col=1,
+    )
+
+    v_colors = ["#e61919" if c >= o else "#1955e6" for o, c in zip(view["open"], view["close"])]
+    fig.add_trace(
+        go.Bar(x=view["date_str"], y=view["volume"], marker_color=v_colors, name="거래량", opacity=0.8),
+        row=3, col=1,
+    )
+
+    legend_cfg = dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
+    if compact:
+        legend_cfg["font"] = dict(size=9)
+        legend_cfg["tracegroupgap"] = 0
+        margin_cfg = dict(l=8, r=58, t=34, b=6)
+    else:
+        margin_cfg = dict(l=15, r=65, t=40, b=20)
+    fig.update_layout(
+        height=height,
+        xaxis_rangeslider_visible=False,
+        hovermode="x unified",
+        dragmode="zoom" if allow_zoom else False,
+        legend=legend_cfg,
+        margin=margin_cfg,
+    )
+    if not allow_zoom:
+        fig.update_xaxes(fixedrange=True)
+        fig.update_yaxes(fixedrange=True)
+    if use_log:
+        y_min = float(min(view["low"].min(), view["바닥(빨강)"].min())) * 0.9
+        y_max = float(max(view["high"].max(), view["상투(빨강)"].max())) * 1.1
+        cand_ticks = []
+        for exp in range(2, 8):
+            base = 10 ** exp
+            for mult in [1, 1.5, 2, 3, 4, 5, 7, 8]:
+                v = int(base * mult)
+                if y_min <= v <= y_max:
+                    cand_ticks.append(v)
+        fig.update_yaxes(
+            type="log",
+            tickvals=cand_ticks,
+            ticktext=[f"{v:,}" for v in cand_ticks],
+            showgrid=True,
+            gridcolor="#e5e5e5",
+            row=1, col=1,
+        )
+    else:
+        fig.update_yaxes(
+            tickformat=",",
+            showgrid=True,
+            gridcolor="#e5e5e5",
+            row=1, col=1,
+        )
+    # 현재가: 빨간 점선 + 금액 숫자 라벨(오른쪽 안쪽에 붙여 잘리지 않게)
+    if idx_flag:
+        price_tag = f"현재 {cur_p:,.2f}"
+    else:
+        price_tag = f"현재가 {fmt_price(cur_p, idx_flag)}"
+    _y_lo = float(min(view["low"].min(), view["바닥(빨강)"].min()))
+    _y_hi = float(max(view["high"].max(), view["상투(빨강)"].max()))
+    # 현재가가 화면 위쪽에 있으면 라벨을 선 아래로 내려 잘리지 않게 한다
+    _price_near_top = cur_p > _y_lo + (_y_hi - _y_lo) * 0.85
+    # 로그 스케일에서는 annotation y를 log10 값으로 줘야 그 위치에 찍힌다(plotly 규칙)
+    _anno_y = float(np.log10(cur_p)) if use_log else float(cur_p)
+    fig.add_hline(
+        y=cur_p, line_dash="dot", line_color="#d62828", line_width=1.3,
+        row=1, col=1,
+    )
+    fig.add_annotation(
+        xref="x domain", yref="y", x=0.997, y=_anno_y,
+        text=f"<b>{price_tag}</b>",
+        showarrow=False,
+        xanchor="right",
+        yanchor="top" if _price_near_top else "bottom",
+        yshift=-4 if _price_near_top else 4,
+        font=dict(color="#d62828", size=12),
+        bgcolor="rgba(255,255,255,0.88)",
+        bordercolor="#d62828", borderwidth=1, borderpad=3,
+        row=1, col=1,
+    )
+    fig.update_yaxes(range=[0, 100], row=2, col=1)
+
+    # X축 눈금: 표시 구간 시작~끝을 고르게 7개 지점으로 직접 지정
+    tickvals, ticktext = pick_x_ticks(view, timeframe)
+    fig.update_xaxes(
+        type="category",
+        tickmode="array",
+        tickvals=tickvals,
+        ticktext=ticktext,
+    )
+    return fig
+
+
+def render_fullscreen_helper_button():
+    """지원 브라우저에서 Fullscreen API + 가로 고정을 시도하는 작은 보조 버튼.
+
+    Streamlit iframe/모바일 브라우저 보안 정책상 차단될 수 있다. 실패해도 아무 일도
+    일어나지 않으며, chart_fullscreen 전용 화면 자체는 JS 없이도 동작한다.
+    """
+    html = """
+    <div style="display:flex;">
+      <button id="fsbtn" type="button" style="
+        width:100%; padding:5px 4px; border:1px solid #bbb; border-radius:8px;
+        background:#f6f6f6; color:#333; font-size:11px; cursor:pointer; white-space:nowrap;">
+        ⤢ 전체화면
+      </button>
+    </div>
+    <script>
+      (function () {
+        const btn = document.getElementById("fsbtn");
+        const label = "⤢ 전체화면";
+        try {
+          window.parent.document.addEventListener("fullscreenchange", function () {
+            btn.textContent = window.parent.document.fullscreenElement ? "전체화면 해제" : label;
+          });
+        } catch (e) { /* 부모 문서 접근이 막히면 아래 버튼 동작만 try/catch로 처리 */ }
+        btn.addEventListener("click", async function () {
+          try {
+            const P = window.parent;
+            const pdoc = P.document;
+            if (pdoc.fullscreenElement) {
+              await pdoc.exitFullscreen();
+              btn.textContent = label;
+              return;
+            }
+            await pdoc.documentElement.requestFullscreen();
+            btn.textContent = "전체화면 해제";
+            try {
+              if (P.screen && P.screen.orientation && P.screen.orientation.lock) {
+                await P.screen.orientation.lock("landscape");
+              }
+            } catch (e2) { /* 가로 고정은 지원 브라우저에서만 된다 */ }
+          } catch (e) {
+            btn.textContent = "전체화면 불가 — 직접 가로로";
+          }
+        });
+      })();
+    </script>
+    """
+    try:
+        import streamlit.components.v1 as components
+        components.html(html, height=38, scrolling=False)
+    except Exception:
+        # 컴포넌트 호출이 막힌 환경에서도 전용 전체보기 화면은 그대로 동작한다.
+        st.caption("휴대폰을 가로로 돌리면 더 넓게 볼 수 있어요.")
+
+
+active_tab = TAB_CHART if fullscreen_mode else st.radio(
     "화면 선택",
     TAB_LABELS,
     horizontal=True,
@@ -1438,12 +1862,75 @@ active_tab = st.radio(
     label_visibility="collapsed",
 )
 
-if active_tab == TAB_CHART:
+if fullscreen_mode:
+    # ── 전용 전체보기 모드: 한 줄 요약 + 닫기 버튼 뒤 화면을 차트로 채운다 ──────
+    _fs_prefs = dict(DEFAULT_CHART_PREFS)
+    _fs_prefs.update(st.session_state.get(CHART_PREFS_KEY) or {})
+    period_label = st.session_state.get("chart_period")
+    if period_label not in PERIOD_LABELS:
+        period_label = _fs_prefs.get("period")
+    if period_label not in PERIOD_LABELS:
+        period_label = PERIOD_LABELS[0]
+    q_now = (st.session_state.get("selected_query") or query or "").strip()
+    chart_data, _err_kind, _err_msg = prepare_chart_view(q_now, timeframe, period_label)
+    if chart_data is None:
+        if _err_kind == "error":
+            st.error(_err_msg)
+        elif _err_kind == "warning":
+            st.warning(_err_msg)
+        st.button("↩️ 기본 화면으로", on_click=exit_chart_fullscreen, key="chart_fs_exit")
+    else:
+        code = chart_data["code"]
+        name = chart_data["name"]
+        idx_flag = chart_data["idx_flag"]
+        view = chart_data["view"]
+        pos = summarize_chart_position(view, idx_flag)
+        cur_p = pos["cur_p"]
+        hdr_l, hdr_btn, hdr_exit = st.columns([4.6, 1.2, 1.7], vertical_alignment="center")
+        with hdr_l:
+            st.markdown(
+                "<div style='font-size:0.98rem;font-weight:700;line-height:1.25;"
+                "white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>"
+                f"{name} ({code}) · 현재가 {fmt_price(cur_p, idx_flag)} ({pos['chg']:+.2f}%) "
+                f"· {pos['zone']} · {pos['action']}</div>"
+                "<div style='font-size:0.72rem;color:#666;line-height:1.2'>"
+                "📱 휴대폰을 가로로 돌리면 더 넓게 볼 수 있어요. "
+                f"차트는 드래그·스크롤로 확대/이동할 수 있어요 ({period_label}, {tf_label}).</div>",
+                unsafe_allow_html=True,
+            )
+        with hdr_btn:
+            render_fullscreen_helper_button()
+        with hdr_exit:
+            st.button(
+                "↩️ 기본 화면으로",
+                on_click=exit_chart_fullscreen,
+                key="chart_fs_exit",
+                use_container_width=True,
+            )
+        fig = build_position_chart(
+            view, idx_flag, cur_p, timeframe,
+            allow_zoom=True, use_log=use_log,
+            height=fullscreen_chart_height(), compact=True,
+        )
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            config={
+                "scrollZoom": True,
+                "displayModeBar": True,
+                "displaylogo": False,
+                "responsive": True,
+            },
+        )
+
+elif active_tab == TAB_CHART:
+    if "chart_period" not in st.session_state:
+        st.session_state["chart_period"] = PERIOD_LABELS[0]
     period_label = st.radio(
         "조회 기간",
         PERIOD_LABELS,
         horizontal=True,
-        index=0,
+        key="chart_period",
         help="선택한 기간만큼의 일봉·주봉을 차트에 표시합니다(일봉 1년=250봉, 주봉 1년=52봉).",
     )
     bars = PERIOD_BARS[timeframe][period_label]
@@ -1471,39 +1958,30 @@ if active_tab == TAB_CHART:
             f"무릎 {auto_pick['무릎']:,}원{op_txt})을 자동 선택했습니다. 사이드바에서 종목을 바꿀 수 있습니다."
         )
     if q_now:
-        code, name = search_stock(q_now)
-        if not code:
-            st.error(f"'{q_now}'에 해당하는 국내 상장 종목·지수를 찾지 못했습니다. (지수는 '코스피', '코스닥'으로 입력)")
+        chart_data, _err_kind, _err_msg = prepare_chart_view(q_now, timeframe, period_label)
+        if _err_kind == "error":
+            st.error(_err_msg)
+        elif _err_kind == "warning":
+            st.warning(_err_msg)
         else:
-            idx_flag = is_index(code)
-            raw_df = fetch_ohlcv(code, timeframe)
-            if raw_df.empty or len(raw_df) < 60:
-                st.warning(f"{name}({code})의 주가 데이터가 충분하지 않습니다.")
-            else:
-                df = compute_indicators(raw_df, timeframe)
-                view = df.tail(bars).reset_index(drop=True)
+            if chart_data is not None:
+                code = chart_data["code"]
+                name = chart_data["name"]
+                idx_flag = chart_data["idx_flag"]
+                view = chart_data["view"]
                 st.caption(
                     f"차트 표시 구간: {view['date_str'].iloc[0]} ~ {view['date_str'].iloc[-1]} "
                     f"· {len(view):,}봉 ({period_label}, {tf_label})"
                 )
-                last = view.iloc[-1]
-                prev = view.iloc[-2] if len(view) >= 2 else last
-                chg = (last["close"] - prev["close"]) / prev["close"] * 100.0
-
-                cur_p = last["close"]
-                # 현재 위치는 구간명(예: 바닥 ~ 발목 사이)으로 표시하고,
-                # 바로 위 단계선까지의 거리도 함께 보여준다.
-                zone = describe_price_zone(cur_p, last)
-                _above = [
-                    (b_name.split("(")[0], float(last[b_name]))
-                    for b_name, _, _, _, _ in BAND_Z
-                    if pd.notna(last[b_name]) and cur_p < float(last[b_name])
-                ]
-                if _above:
-                    _hi_name, _hi_val = _above[0]
-                    zone = f"{zone} ({_hi_name} 대비 {(cur_p / _hi_val - 1.0) * 100.0:+.1f}%)"
-
-                _zone_name, _action, _action_desc = classify_action(cur_p, last)
+                pos = summarize_chart_position(view, idx_flag)
+                last = pos["last"]
+                prev = pos["prev"]
+                chg = pos["chg"]
+                cur_p = pos["cur_p"]
+                zone = pos["zone"]
+                _zone_name = pos["zone_name"]
+                _action = pos["action"]
+                _action_desc = pos["action_desc"]
                 c1, c2, c3, c4 = st.columns(4)
                 c1.metric(f"{name} ({code})", fmt_price(cur_p, idx_flag), f"{chg:+.2f}%")
                 c2.metric("현재 추정 위치", zone)
@@ -1517,198 +1995,28 @@ if active_tab == TAB_CHART:
                         "진짜 무릎은 오랜 바닥·발목 횡보 후 위로 통과하는 경우입니다."
                     )
 
-                st.markdown("[⬇️ 아래 단계별 가격표로 바로 이동](#price-table)")
-
-                fig = make_subplots(
-                    rows=3, cols=1, shared_xaxes=True,
-                    vertical_spacing=0.03,
-                    row_heights=[0.62, 0.19, 0.19],
-                )
-
-                # 매수 구간(무릎~허벅지)·매도 구간(어깨~상투) 음영
-                for _lo, _hi, _label, _rgba in [
-                    ("무릎(파랑)", "허벅지(주황)", "매수 구간", "rgba(0,160,60,0.10)"),
-                    ("어깨(초록)", "상투(빨강)", "분할·전량 매도 구간", "rgba(220,40,40,0.10)"),
-                ]:
-                    fig.add_trace(
-                        go.Scatter(
-                            x=view["date_str"], y=view[_hi], mode="lines",
-                            line=dict(width=0), showlegend=False, hoverinfo="skip",
-                        ),
-                        row=1, col=1,
-                    )
-                    fig.add_trace(
-                        go.Scatter(
-                            x=view["date_str"], y=view[_lo], mode="lines",
-                            line=dict(width=0), fill="tonexty", fillcolor=_rgba,
-                            name=_label, hoverinfo="skip",
-                        ),
-                        row=1, col=1,
+                _link_col, _fs_col = st.columns([3.6, 1.8])
+                with _link_col:
+                    st.markdown("[⬇️ 아래 단계별 가격표로 바로 이동](#price-table)")
+                with _fs_col:
+                    st.button(
+                        "⛶ 가로 전체보기",
+                        on_click=enter_chart_fullscreen,
+                        key="chart_fs_enter",
+                        use_container_width=True,
+                        help="헤더·표·설명을 숨기고 차트를 화면에 꽉 채워 봅니다. "
+                             "휴대폰을 가로로 돌리면 더 넓게 볼 수 있어요.",
                     )
 
-                fig.add_trace(
-                    go.Candlestick(
-                        x=view["date_str"],
-                        open=view["open"], high=view["high"],
-                        low=view["low"], close=view["close"],
-                        increasing_line_color="#e61919", increasing_fillcolor="#e61919",
-                        decreasing_line_color="#1955e6", decreasing_fillcolor="#1955e6",
-                        name="주가",
-                    ),
-                    row=1, col=1,
+                fig = build_position_chart(
+                    view, idx_flag, cur_p, timeframe, allow_zoom, use_log, height=680,
                 )
-
-                for b_name, _, col, lw, dash in BAND_Z:
-                    fig.add_trace(
-                        go.Scatter(
-                            x=view["date_str"], y=view[b_name],
-                            mode="lines", line=dict(color=col, width=lw, dash=dash),
-                            name=b_name,
-                        ),
-                        row=1, col=1,
-                    )
-
-                # 매수·매도 마커 (메뉴얼 기준)
-                # 매수: 무릎선 통과 후 지지 확인(일봉 5봉·주봉 2봉 연속 종가 유지, 앱 가정)
-                _confirm = 5 if timeframe == "day" else 2
-                knee_ok = knee_confirmed_cross(view, _confirm)
-                if knee_ok.any():
-                    pts = view[knee_ok]
-                    fig.add_trace(
-                        go.Scatter(
-                            x=pts["date_str"], y=pts["low"] * 0.95,
-                            mode="markers",
-                            marker=dict(symbol="triangle-up", size=11, color="#00a03c"),
-                            name="매수 검토 (무릎 통과 확인)",
-                        ),
-                        row=1, col=1,
-                    )
-
-                # 매도: 어깨선·상투선 종가 상향 통과 지점
-                for _band, _label, _color in [
-                    ("어깨(초록)", "분할 매도 시작 (어깨 도달)", "#ff7f00"),
-                    ("상투(빨강)", "전량 매도 구간 (상투 도달)", "#d62828"),
-                ]:
-                    _above = view["close"] >= view[_band]
-                    _cross = _above & ~_above.shift(1, fill_value=False)
-                    if _cross.any():
-                        pts = view[_cross]
-                        fig.add_trace(
-                            go.Scatter(
-                                x=pts["date_str"], y=pts["high"] * 1.05,
-                                mode="markers",
-                                marker=dict(symbol="triangle-down", size=11, color=_color),
-                                name=_label,
-                            ),
-                            row=1, col=1,
-                        )
-
-                _breaks = support_break_markers(view)
-                for _label, _grp in _breaks.groupby("label") if not _breaks.empty else []:
-                    fig.add_trace(
-                        go.Scatter(
-                            x=_grp["date_str"], y=_grp["low"] * 0.92,
-                            mode="markers",
-                            marker=dict(symbol="x", size=12, color="#7a3fa8", line=dict(width=2)),
-                            name=_label,
-                        ),
-                        row=1, col=1,
-                    )
-
-                fig.add_trace(
-                    go.Scatter(x=view["date_str"], y=view["slow_k"], mode="lines", line=dict(color="#ff6600", width=1.2), name="Slow %K(12,5)"),
-                    row=2, col=1,
-                )
-                fig.add_trace(
-                    go.Scatter(x=view["date_str"], y=view["slow_d"], mode="lines", line=dict(color="#7b2cbf", width=1.2), name="Slow %D(5)"),
-                    row=2, col=1,
-                )
-
-                v_colors = ["#e61919" if c >= o else "#1955e6" for o, c in zip(view["open"], view["close"])]
-                fig.add_trace(
-                    go.Bar(x=view["date_str"], y=view["volume"], marker_color=v_colors, name="거래량", opacity=0.8),
-                    row=3, col=1,
-                )
-
-                fig.update_layout(
-                    height=680,
-                    xaxis_rangeslider_visible=False,
-                    hovermode="x unified",
-                    dragmode="zoom" if allow_zoom else False,
-                    legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
-                    margin=dict(l=15, r=65, t=40, b=20),
-                )
-                if not allow_zoom:
-                    fig.update_xaxes(fixedrange=True)
-                    fig.update_yaxes(fixedrange=True)
-                if use_log:
-                    y_min = float(min(view["low"].min(), view["바닥(빨강)"].min())) * 0.9
-                    y_max = float(max(view["high"].max(), view["상투(빨강)"].max())) * 1.1
-                    cand_ticks = []
-                    for exp in range(2, 8):
-                        base = 10 ** exp
-                        for mult in [1, 1.5, 2, 3, 4, 5, 7, 8]:
-                            v = int(base * mult)
-                            if y_min <= v <= y_max:
-                                cand_ticks.append(v)
-                    fig.update_yaxes(
-                        type="log",
-                        tickvals=cand_ticks,
-                        ticktext=[f"{v:,}" for v in cand_ticks],
-                        showgrid=True,
-                        gridcolor="#e5e5e5",
-                        row=1, col=1,
-                    )
-                else:
-                    fig.update_yaxes(
-                        tickformat=",",
-                        showgrid=True,
-                        gridcolor="#e5e5e5",
-                        row=1, col=1,
-                    )
-                # 현재가: 빨간 점선 + 금액 숫자 라벨(오른쪽 안쪽에 붙여 잘리지 않게)
-                if idx_flag:
-                    price_tag = f"현재 {cur_p:,.2f}"
-                else:
-                    price_tag = f"현재가 {fmt_price(cur_p, idx_flag)}"
-                _y_lo = float(min(view["low"].min(), view["바닥(빨강)"].min()))
-                _y_hi = float(max(view["high"].max(), view["상투(빨강)"].max()))
-                # 현재가가 화면 위쪽에 있으면 라벨을 선 아래로 내려 잘리지 않게 한다
-                _price_near_top = cur_p > _y_lo + (_y_hi - _y_lo) * 0.85
-                # 로그 스케일에서는 annotation y를 log10 값으로 줘야 그 위치에 찍힌다(plotly 규칙)
-                _anno_y = float(np.log10(cur_p)) if use_log else float(cur_p)
-                fig.add_hline(
-                    y=cur_p, line_dash="dot", line_color="#d62828", line_width=1.3,
-                    row=1, col=1,
-                )
-                fig.add_annotation(
-                    xref="x domain", yref="y", x=0.997, y=_anno_y,
-                    text=f"<b>{price_tag}</b>",
-                    showarrow=False,
-                    xanchor="right",
-                    yanchor="top" if _price_near_top else "bottom",
-                    yshift=-4 if _price_near_top else 4,
-                    font=dict(color="#d62828", size=12),
-                    bgcolor="rgba(255,255,255,0.88)",
-                    bordercolor="#d62828", borderwidth=1, borderpad=3,
-                    row=1, col=1,
-                )
-                fig.update_yaxes(range=[0, 100], row=2, col=1)
-
-                # X축 눈금: 표시 구간 시작~끝을 고르게 7개 지점으로 직접 지정
-                tickvals, ticktext = pick_x_ticks(view, timeframe)
-                fig.update_xaxes(
-                    type="category",
-                    tickmode="array",
-                    tickvals=tickvals,
-                    ticktext=ticktext,
-                )
-
                 st.plotly_chart(
                     fig,
                     use_container_width=True,
                     config={"scrollZoom": allow_zoom, "displayModeBar": allow_zoom},
                 )
+                _confirm = 5 if timeframe == "day" else 2
                 st.caption(
                     "초록 음영은 매수 구간(무릎~허벅지), 빨간 음영은 분할·전량 매도 구간(어깨~상투)입니다. "
                     "▲ 매수 검토 마커는 무릎선 통과 후 종가가 무릎선 위에 "
@@ -1718,7 +2026,6 @@ if active_tab == TAB_CHART:
                     "댕기왕자 투자 메뉴얼(blog.naver.com/deekelly/224280566920) 기준 표시로, "
                     "과거 위치 표시일 뿐 수익을 보장하지 않습니다."
                 )
-
                 st.markdown('<div id="price-table"></div>', unsafe_allow_html=True)
                 st.subheader("단계별 가격표 (최신 기준)")
                 table_rows = []
