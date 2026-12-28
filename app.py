@@ -1612,6 +1612,22 @@ def build_position_chart(
         row_heights=[0.62, 0.19, 0.19],
     )
 
+    # 호버(마우스 오버) 가격 표기: 종목은 '78,600원', 지수는 '2,543.21p'.
+    # y축에 tickformat이 없으면(로그 스케일 등) Plotly가 78.6k 같은 SI 축약을 쓰므로
+    # 모든 가격 트레이스에 hovertemplate으로 단위·형식을 직접 지정하고
+    # y축에도 hoverformat을 깔아 둔다.
+    price_fmt = ",.2f" if idx_flag else ",.0f"
+    price_unit = "p" if idx_flag else "원"
+    price_ht = f"%{{y:{price_fmt}}}{price_unit}"
+    ohlc_ht = (
+        f"시가 %{{open:{price_fmt}}}{price_unit}<br>"
+        f"고가 %{{high:{price_fmt}}}{price_unit}<br>"
+        f"저가 %{{low:{price_fmt}}}{price_unit}<br>"
+        f"종가 %{{close:{price_fmt}}}{price_unit}<extra>주가</extra>"
+    )
+    low_ht = f"저가 %{{customdata:{price_fmt}}}{price_unit}"
+    high_ht = f"고가 %{{customdata:{price_fmt}}}{price_unit}"
+
     # 매수 구간(무릎~허벅지)·매도 구간(어깨~상투) 음영
     for _lo, _hi, _label, _rgba in [
         ("무릎(파랑)", "허벅지(주황)", "매수 구간", "rgba(0,160,60,0.10)"),
@@ -1640,7 +1656,7 @@ def build_position_chart(
             low=view["low"], close=view["close"],
             increasing_line_color="#e61919", increasing_fillcolor="#e61919",
             decreasing_line_color="#1955e6", decreasing_fillcolor="#1955e6",
-            name="주가",
+            name="주가", hovertemplate=ohlc_ht,
         ),
         row=1, col=1,
     )
@@ -1650,7 +1666,7 @@ def build_position_chart(
             go.Scatter(
                 x=view["date_str"], y=view[b_name],
                 mode="lines", line=dict(color=col, width=lw, dash=dash),
-                name=b_name,
+                name=b_name, hovertemplate=price_ht,
             ),
             row=1, col=1,
         )
@@ -1664,6 +1680,7 @@ def build_position_chart(
         fig.add_trace(
             go.Scatter(
                 x=pts["date_str"], y=pts["low"] * 0.95,
+                customdata=pts["low"], hovertemplate=low_ht,
                 mode="markers",
                 marker=dict(symbol="triangle-up", size=11, color="#00a03c"),
                 name="매수 검토 (무릎 통과 확인)",
@@ -1683,6 +1700,7 @@ def build_position_chart(
             fig.add_trace(
                 go.Scatter(
                     x=pts["date_str"], y=pts["high"] * 1.05,
+                    customdata=pts["high"], hovertemplate=high_ht,
                     mode="markers",
                     marker=dict(symbol="triangle-down", size=11, color=_color),
                     name=_label,
@@ -1695,6 +1713,7 @@ def build_position_chart(
         fig.add_trace(
             go.Scatter(
                 x=_grp["date_str"], y=_grp["low"] * 0.92,
+                customdata=_grp["low"], hovertemplate=low_ht,
                 mode="markers",
                 marker=dict(symbol="x", size=12, color="#7a3fa8", line=dict(width=2)),
                 name=_label,
@@ -1703,17 +1722,18 @@ def build_position_chart(
         )
 
     fig.add_trace(
-        go.Scatter(x=view["date_str"], y=view["slow_k"], mode="lines", line=dict(color="#ff6600", width=1.2), name="Slow %K(12,5)"),
+        go.Scatter(x=view["date_str"], y=view["slow_k"], mode="lines", line=dict(color="#ff6600", width=1.2), name="Slow %K(12,5)", hovertemplate="%{y:.1f}"),
         row=2, col=1,
     )
     fig.add_trace(
-        go.Scatter(x=view["date_str"], y=view["slow_d"], mode="lines", line=dict(color="#7b2cbf", width=1.2), name="Slow %D(5)"),
+        go.Scatter(x=view["date_str"], y=view["slow_d"], mode="lines", line=dict(color="#7b2cbf", width=1.2), name="Slow %D(5)", hovertemplate="%{y:.1f}"),
         row=2, col=1,
     )
 
     v_colors = ["#e61919" if c >= o else "#1955e6" for o, c in zip(view["open"], view["close"])]
     fig.add_trace(
-        go.Bar(x=view["date_str"], y=view["volume"], marker_color=v_colors, name="거래량", opacity=0.8),
+        go.Bar(x=view["date_str"], y=view["volume"], marker_color=v_colors, name="거래량", opacity=0.8,
+               hovertemplate="%{y:,.0f}주"),
         row=3, col=1,
     )
 
@@ -1749,6 +1769,7 @@ def build_position_chart(
             type="log",
             tickvals=cand_ticks,
             ticktext=[f"{v:,}" for v in cand_ticks],
+            hoverformat=price_fmt,
             showgrid=True,
             gridcolor="#e5e5e5",
             row=1, col=1,
@@ -1756,6 +1777,7 @@ def build_position_chart(
     else:
         fig.update_yaxes(
             tickformat=",",
+            hoverformat=price_fmt,
             showgrid=True,
             gridcolor="#e5e5e5",
             row=1, col=1,
@@ -1787,7 +1809,8 @@ def build_position_chart(
         bordercolor="#d62828", borderwidth=1, borderpad=3,
         row=1, col=1,
     )
-    fig.update_yaxes(range=[0, 100], row=2, col=1)
+    fig.update_yaxes(range=[0, 100], hoverformat=".1f", row=2, col=1)
+    fig.update_yaxes(hoverformat=",.0f", row=3, col=1)
 
     # X축 눈금: 표시 구간 시작~끝을 고르게 7개 지점으로 직접 지정
     tickvals, ticktext = pick_x_ticks(view, timeframe)
