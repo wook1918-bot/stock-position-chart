@@ -189,37 +189,187 @@ def fmt_price(v: float, index: bool = False) -> str:
     return f"{v:,.2f}p" if index else f"{int(round(v)):,}원"
 
 
+# ── 종목 앞글자 자동완성 ──────────────────────────────────────────────────
+# 네이버 증권 자동완성(ac.stock.naver.com)은 '삼'·'현' 같은 앞글자만으로도 국내
+# 상장 종목 이름을 실시간으로 돌려준다. 여기에 앞글자 일치 → 이름 포함 → 코드
+# 앞글자 순의 정렬과 지수(코스피·코스닥) 후보를 얹어 후보 목록을 만든다.
+INDEX_SUGGESTIONS = [("KOSPI", "코스피 지수"), ("KOSDAQ", "코스닥 지수")]
+_SUGGESTION_MARKETS = {"KOSPI": "코스피", "KOSDAQ": "코스닥"}
+
+
+def _norm_stock_query(text: str) -> str:
+    """공백·대소문자를 무시한 비교용 키(예: '삼성 I&C' → '삼성i&c')."""
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+_INDEX_ALIAS_KEYS = {_norm_stock_query(k) for k in INDEX_ALIASES}
+
+
+def _index_candidates(query: str) -> list:
+    """'코스'·'코스피'처럼 지수 이름 앞부분이면 코스피·코스닥 지수 후보를 돌려준다."""
+    q = _norm_stock_query(query)
+    if not q or (q.isascii() and len(q) < 2):
+        return []
+    out = []
+    for code, label in INDEX_SUGGESTIONS:
+        aliases = {_norm_stock_query(k) for k, v in INDEX_ALIASES.items() if v[0] == code}
+        if any(a.startswith(q) for a in aliases):
+            out.append({"code": code, "name": label, "market": "지수"})
+    return out
+
+
+def rank_stock_candidates(items: list, query: str, limit: int = 12) -> list:
+    """앞글자 일치 → 이름 포함 → 코드 앞글자 순으로 후보를 정렬한다(순수 함수).
+
+    items 각 항목: {"code": ..., "name": ...} (있으면 market도 함께 돌려준다).
+    같은 순위 안에서는 들어온 순서(네이버 자동완성의 인기·정확도 순)를 지킨다.
+    """
+    q = _norm_stock_query(query)
+    if not q:
+        return []
+    exact, prefix_name, contains_name, prefix_code = [], [], [], []
+    seen = set()
+    for it in items or []:
+        code = str(it.get("code", "")).strip()
+        name = str(it.get("name", "")).strip()
+        if not code or not name or code in seen:
+            continue
+        seen.add(code)
+        nn = _norm_stock_query(name)
+        rec = {"code": code, "name": name}
+        market = str(it.get("market") or "").strip()
+        if market:
+            rec["market"] = _SUGGESTION_MARKETS.get(market, market)
+        if nn == q or code == q:
+            exact.append(rec)
+        elif nn.startswith(q):
+            prefix_name.append(rec)
+        elif q in nn:
+            contains_name.append(rec)
+        elif code.startswith(q):
+            prefix_code.append(rec)
+    return (exact + prefix_name + contains_name + prefix_code)[:limit]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fetch_suggestions(query: str) -> list:
+    """국내 종목 후보 원본(1시간 캐시). 네이버 자동완성 우선, 부족하면 시총 상위 목록 보충."""
+    q = (query or "").strip()
+    items = []
+    try:
+        url = f"https://ac.stock.naver.com/ac?q={urllib.parse.quote(q)}&target=stock"
+        r = http_get(url, timeout=10)
+        r.raise_for_status()
+        for it in (r.json() or {}).get("items", []):
+            code = str(it.get("code", "")).strip()
+            name = str(it.get("name", "")).strip()
+            if it.get("nationCode") == "KOR" and re.fullmatch(r"\d{6}", code) and name:
+                items.append({
+                    "code": code, "name": name,
+                    "market": str(it.get("typeName") or ""),
+                })
+    except Exception:
+        items = []
+    # 네이버 자동완성은 이름 '앞글자'만 찾는다('하이닉' → 결과 없음).
+    # 결과가 적으면 이미 캐시해 둔 시총 상위 종목에서 중간 글자 일치를 보충한다.
+    qn = _norm_stock_query(q)
+    if len(items) < 3 and len(qn) >= 2:
+        try:
+            for c, n, m in fetch_top_market_stocks("ALL", 2):
+                if qn in _norm_stock_query(n) or str(c).startswith(qn):
+                    if not any(it["code"] == c for it in items):
+                        items.append({"code": c, "name": n, "market": m})
+        except Exception:
+            pass
+    return items
+
+
+def suggest_stocks(query: str, limit: int = 12) -> list:
+    """앞글자·일부 글자·종목코드만으로 국내 종목·지수 후보를 찾는다.
+
+    반환: [{"code": "005930", "name": "삼성전자", "market": "코스피"}, ...]
+    정확히 일치하는 이름 → 앞글자 일치 → 이름에 포함 → 코드 앞글자 순.
+    '코스'처럼 지수 이름 앞부분이면 코스피·코스닥 지수가 앞에 붙는다.
+    """
+    q_raw = (query or "").strip()
+    q = _norm_stock_query(q_raw)
+    if not q:
+        return []
+    # 지수 이름을 정확히 입력했으면(코스피·kospi·종합주가지수 등) 지수만 돌려준다.
+    if q in _INDEX_ALIAS_KEYS:
+        for code, label in INDEX_SUGGESTIONS:
+            if any(_norm_stock_query(k) == q and v[0] == code for k, v in INDEX_ALIASES.items()):
+                return [{"code": code, "name": label, "market": "지수"}]
+    idx_part = _index_candidates(q_raw)
+    try:
+        fetched = _fetch_suggestions(q_raw)
+    except Exception:
+        fetched = []
+    seen, stocks = set(), []
+    for it in fetched:
+        code = str(it.get("code", "")).strip()
+        if not code or code in seen or code in INDEX_CODES:
+            continue
+        seen.add(code)
+        stocks.append(it)
+    return idx_part[:2] + rank_stock_candidates(stocks, q_raw, limit)
+
+
+def is_resolved_stock_query(query: str) -> bool:
+    """입력한 글자만으로 종목·지수가 하나로 확정되는지.
+
+    정확한 이름·6자리 코드·지수 이름이거나, 검색 후보가 하나뿐이면 True.
+    여러 후보가 남으면 False → 화면에서 목록을 보여주고 고르게 한다.
+    """
+    q = (query or "").strip()
+    if not q:
+        return False
+    key = _norm_stock_query(q)
+    if key in _INDEX_ALIAS_KEYS or re.fullmatch(r"\d{6}", q):
+        return True
+    cands = suggest_stocks(q)
+    if not cands:
+        return False
+    if len(cands) == 1:
+        return True
+    return any(_norm_stock_query(c["name"]) == key or c["code"] == q for c in cands)
+
+
 @st.cache_data(ttl=3600)
 def search_stock(query: str):
-    """종목명·종목코드·지수명을 (코드, 표시명)으로 변환."""
+    """종목명·종목코드·지수명을 (코드, 표시명)으로 변환.
+
+    전체 이름이 아니어도 앞글자·일부 글자로 가장 잘 맞는 종목 하나를 고른다.
+    후보 목록이 필요하면 suggest_stocks()를 쓴다.
+    """
     q = (query or "").strip()
     if not q:
         return None, None
 
-    key = q.replace(" ", "").lower()
+    key = _norm_stock_query(q)
     if key in INDEX_ALIASES:
         return INDEX_ALIASES[key]
 
     if re.fullmatch(r"\d{6}", q):
-        url = f"https://ac.stock.naver.com/ac?q={urllib.parse.quote(q)}&target=stock"
-        r = requests.get(url, headers=HEADERS, timeout=10).json()
-        for item in r.get("items", []):
+        try:
+            items = _fetch_suggestions(q)
+        except Exception:
+            items = []
+        for item in items:
             if item.get("code") == q:
                 return q, item.get("name", q)
         return q, q
 
-    url = f"https://ac.stock.naver.com/ac?q={urllib.parse.quote(q)}&target=stock"
-    r = requests.get(url, headers=HEADERS, timeout=10).json()
-    items = [
-        it for it in r.get("items", [])
-        if it.get("nationCode") == "KOR" and re.fullmatch(r"\d{6}", str(it.get("code", "")))
-    ]
-    if not items:
+    try:
+        ranked = rank_stock_candidates(_fetch_suggestions(q), q)
+    except Exception:
+        ranked = []
+    if not ranked:
         return None, None
-    for it in items:
-        if it.get("name", "").replace(" ", "").lower() == q.replace(" ", "").lower():
+    for it in ranked:
+        if _norm_stock_query(it["name"]) == key:
             return it["code"], it["name"]
-    return items[0]["code"], items[0]["name"]
+    return ranked[0]["code"], ranked[0]["name"]
 
 
 @st.cache_data(ttl=600)
@@ -1431,6 +1581,36 @@ def set_selected_stock(stock_name: str):
     st.session_state["active_tab"] = TAB_CHART
 
 
+def render_suggestion_buttons(query_text: str, prefix: str, heading: bool = False) -> bool:
+    """앞글자 검색 후보를 버튼으로 보여준다. 누르면 그 종목 이름으로 차트를 연다.
+
+    입력이 이미 종목·지수 하나로 확정됐거나 후보가 없으면 아무것도 그리지 않는다.
+    반환값: 후보 목록을 실제로 그렸는지.
+    """
+    q = (query_text or "").strip()
+    if not q or re.fullmatch(r"\d{6}", q) or is_resolved_stock_query(q):
+        return False
+    cands = suggest_stocks(q)
+    if not cands:
+        return False
+    if heading:
+        st.markdown(f"#### 🔎 '{q}' 검색 결과 {len(cands)}개")
+        st.caption(
+            "종목을 누르면 바로 차트가 열립니다. 글자를 더 입력하면 목록이 좁혀집니다."
+        )
+    else:
+        st.caption(f"🔎 '{q}' 앞글자 검색 후보 {len(cands)}개 — 누르면 차트가 열립니다")
+    for c in cands:
+        st.button(
+            f"{c['name']} ({c['code']})",
+            key=f"{prefix}_sug_{c['code']}",
+            on_click=set_selected_stock,
+            args=(c["name"],),
+            use_container_width=True,
+        )
+    return True
+
+
 if fullscreen_mode:
     # 전체보기에서는 사이드바·검색/설정 폼을 숨기고 보관해 둔 조회 설정을 그대로 쓴다.
     _fs_prefs = dict(DEFAULT_CHART_PREFS)
@@ -1445,8 +1625,10 @@ else:
         query = st.text_input(
             "종목명·종목코드·지수",
             key="selected_query",
-            placeholder="예: 삼성전자, 신세계, 004170, 코스피, 코스닥",
+            placeholder="앞글자만 입력: 삼성 → 삼성전자·삼성SDI, 005930, 코스피",
+            help="앞글자만 입력하고 엔터를 누르면 맞는 종목 이름이 목록으로 뜹니다. 목록에서 누르면 차트가 열립니다.",
         )
+        render_suggestion_buttons(query, "side")
         tf_label = st.radio("봉 구분", ["일봉", "주봉"], horizontal=True, key="tf_label")
         if "use_log" not in st.session_state:
             st.session_state["use_log"] = True
@@ -1782,32 +1964,30 @@ def build_position_chart(
             gridcolor="#e5e5e5",
             row=1, col=1,
         )
-    # 현재가: 빨간 점선 + 금액 숫자 라벨(오른쪽 안쪽에 붙여 잘리지 않게)
+    # 현재가: 빨간 점선은 그대로 두고, 금액 라벨은 캔들·밴드를 가리지 않도록
+    # 가격 서브플롯 위에 미리 비워 둔 맨 우측 상단 여백에 붙인다.
+    # (예전에는 점선 위 플롯 오른쪽 안쪽에 두어 최근 캔들과 밴드를 덮었다.)
     if idx_flag:
         price_tag = f"현재 {cur_p:,.2f}"
     else:
         price_tag = f"현재가 {fmt_price(cur_p, idx_flag)}"
-    _y_lo = float(min(view["low"].min(), view["바닥(빨강)"].min()))
-    _y_hi = float(max(view["high"].max(), view["상투(빨강)"].max()))
-    # 현재가가 화면 위쪽에 있으면 라벨을 선 아래로 내려 잘리지 않게 한다
-    _price_near_top = cur_p > _y_lo + (_y_hi - _y_lo) * 0.85
-    # 로그 스케일에서는 annotation y를 log10 값으로 줘야 그 위치에 찍힌다(plotly 규칙)
-    _anno_y = float(np.log10(cur_p)) if use_log else float(cur_p)
+    _badge_px = 30 if compact else 34        # 라벨 박스가 들어갈 위쪽 여백(px)
+    _domain = list(fig.layout.yaxis.domain)  # make_subplots가 정한 1행(가격) 영역
+    _reserve = min(0.15, _badge_px / float(max(height, 120)))
+    _plot_top = float(_domain[1]) - _reserve
+    fig.update_yaxes(domain=[float(_domain[0]), _plot_top], row=1, col=1)
     fig.add_hline(
         y=cur_p, line_dash="dot", line_color="#d62828", line_width=1.3,
         row=1, col=1,
     )
     fig.add_annotation(
-        xref="x domain", yref="y", x=0.997, y=_anno_y,
+        xref="paper", yref="y domain", x=1.0, y=1.0,
         text=f"<b>{price_tag}</b>",
         showarrow=False,
-        xanchor="right",
-        yanchor="top" if _price_near_top else "bottom",
-        yshift=-4 if _price_near_top else 4,
-        font=dict(color="#d62828", size=12),
-        bgcolor="rgba(255,255,255,0.88)",
-        bordercolor="#d62828", borderwidth=1, borderpad=3,
-        row=1, col=1,
+        xanchor="right", yanchor="bottom", yshift=4,
+        font=dict(color="#d62828", size=11 if compact else 12),
+        bgcolor="rgba(255,255,255,0.95)",
+        bordercolor="#d62828", borderwidth=1, borderpad=2 if compact else 3,
     )
     fig.update_yaxes(range=[0, 100], hoverformat=".1f", row=2, col=1)
     fig.update_yaxes(hoverformat=",.0f", row=3, col=1)
@@ -1980,6 +2160,14 @@ elif active_tab == TAB_CHART:
             f"{auto_pick['무릎 대비(%)']:+.1f}%, 현재가 {auto_pick['현재가']:,}원 · "
             f"무릎 {auto_pick['무릎']:,}원{op_txt})을 자동 선택했습니다. 사이드바에서 종목을 바꿀 수 있습니다."
         )
+    if q_now and not is_resolved_stock_query(q_now):
+        # 앞글자만 입력한 단계: 차트 대신 후보 목록을 먼저 보여주고 고르게 한다.
+        if not render_suggestion_buttons(q_now, "main", heading=True):
+            st.error(
+                f"'{q_now}'에 해당하는 국내 상장 종목·지수를 찾지 못했습니다. "
+                "(지수는 '코스피', '코스닥'으로 입력)"
+            )
+        q_now = ""
     if q_now:
         chart_data, _err_kind, _err_msg = prepare_chart_view(q_now, timeframe, period_label)
         if _err_kind == "error":
