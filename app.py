@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -510,6 +511,146 @@ _FIN_ROWS = [
     ("PBR", "PBR(배)", "{:.2f}"),
     ("주당배당금", "주당배당금(원)", "{:,.0f}"),
 ]
+
+
+# ── 마지막으로 보던 종목 기억·복원 ──────────────────────────────────────────
+# 예전에는 새로고침(F5)마다 세션이 새로 시작돼 '가장 저평가(최저 위치) 종목' 자동 선정이
+# 다시 돌았고, 그래서 보던 종목이 바뀌었다. 이제는 마지막으로 본 종목을 세 곳에 기억해
+# 두고, 아래 우선순위로 되살린다.
+#   1) URL 쿼리 파라미터 `?q=005930`(종목코드) / `?q=KOSPI`(지수) — 새로고침에 100% 유지
+#   2) 서버 프로세스 공용 메모리(st.cache_resource) — 맨 주소로 새 세션에 들어와도 복원
+#   3) /tmp 런타임 파일 — 서버 프로세스가 재시작돼도 같은 컨테이너라면 복원
+#      (Streamlit Cloud 컨테이너가 새로 만들어지면 3)은 초기화되지만 1)·2)는 그대로 동작)
+# 어떤 저장 수단이 실패해도 앱은 멈추지 않는다(예외는 삼킨다).
+LAST_STOCK_PARAM = "q"
+LAST_STOCK_FILE_ENV = "STOCK_POSITION_LAST_STOCK_FILE"
+LAST_STOCK_DEFAULT_FILE = "/tmp/stock_position_last_stock.json"
+
+
+def last_stock_file_path() -> Path:
+    """마지막 종목 런타임 파일 경로(테스트에서는 환경변수로 격리)."""
+    override = (os.environ.get(LAST_STOCK_FILE_ENV) or "").strip()
+    return Path(override) if override else Path(LAST_STOCK_DEFAULT_FILE)
+
+
+def normalize_stock_code(value) -> str:
+    """URL·저장값을 종목코드(6자리 숫자) 또는 지수 코드(KOSPI/KOSDAQ)로 정규화. 아니면 ''."""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else ""
+    v = str(value or "").strip()
+    if re.fullmatch(r"\d{6}", v):
+        return v
+    if v.upper() in INDEX_CODES:
+        return v.upper()
+    return ""
+
+
+def index_display_name(code: str) -> str:
+    """지수 코드(KOSPI/KOSDAQ)의 화면 표시 이름."""
+    key = "kospi" if (code or "").upper() == "KOSPI" else "kosdaq"
+    return INDEX_ALIASES[key][1]
+
+
+@st.cache_resource(show_spinner=False)
+def _last_stock_store() -> dict:
+    """서버 프로세스 동안 모든 세션에 공유되는 마지막 조회 종목 보관함."""
+    return {"code": "", "name": ""}
+
+
+def load_last_stock_memory() -> dict:
+    """메모리에 남은 마지막 종목 {'code','name'} — 없거나 잘못됐으면 빈 dict."""
+    try:
+        raw = _last_stock_store() or {}
+    except Exception:
+        return {}
+    code = normalize_stock_code(raw.get("code"))
+    if not code:
+        return {}
+    return {"code": code, "name": str(raw.get("name") or "").strip()}
+
+
+def load_last_stock_file() -> dict:
+    """런타임 파일에 남은 마지막 종목 {'code','name'} — 없거나 깨졌으면 빈 dict."""
+    try:
+        with open(last_stock_file_path(), encoding="utf-8") as f:
+            raw = json.load(f) or {}
+    except Exception:
+        return {}
+    code = normalize_stock_code(raw.get("code"))
+    if not code:
+        return {}
+    return {"code": code, "name": str(raw.get("name") or "").strip()}
+
+
+def save_last_stock_file(code: str, name: str = "") -> None:
+    """런타임 파일에 마지막 종목 기록(실패는 무시)."""
+    try:
+        path = last_stock_file_path()
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"code": code, "name": name or ""}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def load_last_stock() -> dict:
+    """마지막 종목: 같은 서버 프로세스 메모리 → 런타임 파일 순으로 찾는다."""
+    mem = load_last_stock_memory()
+    if mem:
+        return mem
+    return load_last_stock_file()
+
+
+def stock_query_for_last_stock(last: dict) -> str:
+    """저장된 마지막 종목을 화면 검색어로 복원한다(이름이 있으면 이름, 없으면 코드)."""
+    code = normalize_stock_code((last or {}).get("code"))
+    if not code:
+        return ""
+    name = str((last or {}).get("name") or "").strip()
+    if is_index(code):
+        return name or index_display_name(code)
+    return name or code
+
+
+def initial_query_from_url() -> str:
+    """URL의 `?q=종목코드/지수`를 검색어로 바꾼다. 없거나 잘못된 값이면 ''."""
+    try:
+        raw = st.query_params.get(LAST_STOCK_PARAM, "")
+    except Exception:
+        raw = ""
+    code = normalize_stock_code(raw)
+    if not code:
+        return ""
+    last = load_last_stock()
+    if last.get("code") == code:
+        return stock_query_for_last_stock(last)
+    if is_index(code):
+        return index_display_name(code)
+    return code
+
+
+def remember_last_stock(code: str, name: str = "") -> None:
+    """지금 보고 있는 종목을 URL(?q=코드)·서버 메모리·런타임 파일에 기록한다."""
+    code = normalize_stock_code(code)
+    if not code:
+        return
+    name = (name or "").strip()
+    try:
+        info = _last_stock_store()
+        info["code"] = code
+        info["name"] = name
+    except Exception:
+        pass
+    save_last_stock_file(code, name)
+    try:
+        raw = st.query_params.get(LAST_STOCK_PARAM, "")
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else ""
+        if str(raw or "").strip() != code:
+            st.query_params[LAST_STOCK_PARAM] = code
+    except Exception:
+        pass
 
 
 def _to_num(cell: dict) -> float:
@@ -1519,13 +1660,21 @@ if "selected_query" not in st.session_state:
         _prefs.update(st.session_state.get(CHART_PREFS_KEY) or {})
         st.session_state["selected_query"] = _prefs.get("query") or DEFAULT_STOCK
     else:
-        with st.spinner("코스피·코스닥 흑자 기업 중 가장 위치가 낮은 종목을 찾는 중..."):
-            auto_pick = get_lowest_market_stock("ALL")
-        if auto_pick:
-            st.session_state["selected_query"] = auto_pick["종목명"]
-            st.session_state["auto_pick"] = auto_pick
+        # 보던 종목 복원 우선순위
+        #   1) URL `?q=종목코드/지수` → 최저 위치 종목을 조회하지 않고 그 종목을 바로 연다
+        #   2) 맨 주소로 다시 들어온 경우 → 마지막으로 보던 종목(메모리 → 런타임 파일)
+        #   3) 저장된 종목이 하나도 없을 때만 기존처럼 최저 위치 종목을 자동 선정한다
+        _restore_query = initial_query_from_url() or stock_query_for_last_stock(load_last_stock())
+        if _restore_query:
+            st.session_state["selected_query"] = _restore_query
         else:
-            st.session_state["selected_query"] = DEFAULT_STOCK
+            with st.spinner("코스피·코스닥 흑자 기업 중 가장 위치가 낮은 종목을 찾는 중..."):
+                auto_pick = get_lowest_market_stock("ALL")
+            if auto_pick:
+                st.session_state["selected_query"] = auto_pick["종목명"]
+                st.session_state["auto_pick"] = auto_pick
+            else:
+                st.session_state["selected_query"] = DEFAULT_STOCK
 
 
 # 상단 화면 전환용 탭 이름.
@@ -2087,6 +2236,7 @@ if fullscreen_mode:
         name = chart_data["name"]
         idx_flag = chart_data["idx_flag"]
         view = chart_data["view"]
+        remember_last_stock(code, name)
         pos = summarize_chart_position(view, idx_flag)
         cur_p = pos["cur_p"]
         hdr_l, hdr_btn, hdr_exit = st.columns([4.6, 1.2, 1.7], vertical_alignment="center")
@@ -2180,6 +2330,7 @@ elif active_tab == TAB_CHART:
                 name = chart_data["name"]
                 idx_flag = chart_data["idx_flag"]
                 view = chart_data["view"]
+                remember_last_stock(code, name)
                 st.caption(
                     f"차트 표시 구간: {view['date_str'].iloc[0]} ~ {view['date_str'].iloc[-1]} "
                     f"· {len(view):,}봉 ({period_label}, {tf_label})"

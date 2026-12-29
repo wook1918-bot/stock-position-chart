@@ -11,7 +11,9 @@ Streamlit 세션 없이도 돌도록 app.py에서 함수 정의 구간만 잘라
 
 실행: python3 test_default_pick.py
 """
+import os
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,6 +23,12 @@ import numpy as np
 import pandas as pd
 import requests
 from streamlit.testing.v1 import AppTest
+
+# 다른 테스트가 남긴 '마지막 보던 종목' 런타임 파일과 격리해, 저장된 종목이 없는
+# 첫 화면(=최저 위치 종목 자동 선정)을 검증한다.
+os.environ["STOCK_POSITION_LAST_STOCK_FILE"] = os.path.join(
+    tempfile.mkdtemp(prefix="stock_last_stock_isolated_"), "last_stock.json"
+)
 
 FAILS = []
 
@@ -264,6 +272,9 @@ if pick:
 
 # ── 3. Streamlit 앱 첫 화면 ────────────────────────────────────────────
 t2 = time.perf_counter()
+# 이 AppTest 세션도 저장된 마지막 종목이 없는 첫 접속이어야 한다(공용 메모리 캐시 비움).
+import streamlit as _st
+_st.cache_resource.clear()
 at = AppTest.from_file("app.py", default_timeout=300).run()
 app_elapsed = time.perf_counter() - t2
 check("앱 실행 예외 없음", not at.exception, [e.value for e in at.exception])
